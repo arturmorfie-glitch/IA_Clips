@@ -11,6 +11,8 @@ CAMERA_SMOOTHING_SECONDS = 0.9
 CAMERA_DEAD_ZONE = 0.06
 CAMERA_ALPHA = 0.06
 MAX_CAMERA_PAN_CROPS_PER_SECOND = 0.22
+FULL_FRAME_FALLBACK_RATIO = 0.25
+SMALL_SUBJECT_WIDTH_RATIO = 0.22
 OUTPUT_WIDTH = 1080
 OUTPUT_HEIGHT = 1920
 
@@ -41,6 +43,20 @@ def smooth_camera(raw, cw, fps=30):
         cam[i] = c
     return cam
 
+
+def should_fit_full_frame(person_counts, person_width_ratios=()):
+    if not person_counts:
+        return True
+    wide_or_uncertain_frames = sum(
+        count != 1 or (
+            index < len(person_width_ratios)
+            and person_width_ratios[index] < SMALL_SUBJECT_WIDTH_RATIO
+        )
+        for index, count in enumerate(person_counts)
+    )
+    return wide_or_uncertain_frames / len(person_counts) >= FULL_FRAME_FALLBACK_RATIO
+
+
 _models = {}
 
 def track_x(clip, step=2):
@@ -48,11 +64,30 @@ def track_x(clip, step=2):
     W, H = cap.get(3), cap.get(4)
     n, fps = int(cap.get(7)), cap.get(cv2.CAP_PROP_FPS)
     cap.release()
+    if W <= 0 or H <= 0 or n <= 0:
+        raise RuntimeError(f"No se pudo leer el video para analizar el encuadre: {clip}")
     fps = fps if np.isfinite(fps) and fps > 0 else 30
     cw = min(int(W), int(H * 9 / 16 * FRAMING_SCALE)) // 2 * 2
     if cw < 2:
         raise RuntimeError(f"No se pudo determinar el ancho de encuadre del video: {clip}")
     pts, last = [], W / 2
+    person_counts = []
+    person_width_ratios = []
+
+    def record_detection(result):
+        nonlocal last
+        boxes = result.boxes
+        if boxes is not None and len(boxes):
+            detected = boxes.xyxy.cpu().numpy()
+            person_counts.append(len(detected))
+            person_width_ratios.append(float(np.max(detected[:, 2] - detected[:, 0]) / W))
+            largest = ((detected[:, 2] - detected[:, 0]) * (detected[:, 3] - detected[:, 1])).argmax()
+            last = float((detected[largest, 0] + detected[largest, 2]) / 2)
+        else:
+            person_counts.append(0)
+            person_width_ratios.append(0.0)
+        pts.append(last)
+
     device = 0 if gpu_is_safe() else "cpu"
     model_path = os.path.join(os.path.dirname(__file__), "yolo11n.pt" if device == "cpu" else "yolo11s.pt")
     if model_path not in _models:
@@ -69,15 +104,15 @@ def track_x(clip, step=2):
                 if not gpu_is_safe():
                     raise RuntimeError("YOLO detuvo CUDA por el limite de seguridad de la GPU.")
                 last_safety_check = time.monotonic()
-            if r.boxes is not None and len(r.boxes):
-                b = r.boxes.xyxy.cpu().numpy(); k = ((b[:,2]-b[:,0]) * (b[:,3]-b[:,1])).argmax()
-                last = float((b[k,0] + b[k,2]) / 2)
-            pts.append(last)
+            record_detection(r)
     except Exception as exc:
         if device == "cpu":
             raise RuntimeError(f"El seguimiento de personas fallo incluso en CPU: {exc}") from exc
         print(f"Seguimiento CUDA detenido por error o limite de seguridad; reintentando en CPU: {exc}")
         pts.clear()
+        person_counts.clear()
+        person_width_ratios.clear()
+        last = W / 2
         cpu_model_path = os.path.join(os.path.dirname(__file__), "yolo11n.pt")
         if cpu_model_path not in _models:
             _models[cpu_model_path] = YOLO(cpu_model_path)
@@ -85,13 +120,15 @@ def track_x(clip, step=2):
         detections = cpu_model.track(source=str(clip), stream=True, classes=[0], persist=True, tracker="bytetrack.yaml",
                                      vid_stride=step, imgsz=YOLO_IMAGE_SIZE, verbose=False, device="cpu")
         for r in detections:
-            if r.boxes is not None and len(r.boxes):
-                b = r.boxes.xyxy.cpu().numpy(); k = ((b[:,2]-b[:,0]) * (b[:,3]-b[:,1])).argmax()
-                last = float((b[k,0] + b[k,2]) / 2)
-            pts.append(last)
+            record_detection(r)
+    if not pts:
+        return np.full(n, W / 2, dtype=float), True
     raw = np.interp(np.arange(n), np.arange(len(pts)) * step, pts)
     raw = np.clip(raw, cw / 2, W - cw / 2)
-    return smooth_camera(raw, cw, fps)
+    fit_full_frame = should_fit_full_frame(person_counts, person_width_ratios)
+    if fit_full_frame:
+        print("Encuadre amplio: se conserva el fotograma completo cuando no hay un sujeto unico claro.")
+    return smooth_camera(raw, cw, fps), fit_full_frame
 
 
 AF = "highpass=f=80,afftdn=nr=12:nf=-35,acompressor=threshold=-20dB:ratio=3:attack=5:release=80,loudnorm=I=-14:TP=-1.5:LRA=11"
@@ -101,11 +138,11 @@ VF = (
     f"scale={OUTPUT_WIDTH}:{OUTPUT_HEIGHT}:flags=bilinear,eq=brightness=-0.18[bg];"
     f"[fgsrc]scale={OUTPUT_WIDTH}:{OUTPUT_HEIGHT}:force_original_aspect_ratio=decrease:flags=lanczos[fg];"
     f"[bg][fg]overlay=(W-w)/2:(H-h)/2:shortest=1,"
-    f"unsharp=5:5:0.55:5:5:0.35,subtitles={{ass}}[v]"
+    f"unsharp=5:5:0.35:5:5:0.2,subtitles={{ass}}[v]"
 )
 
 def render_vertical(clip, ass_name, out, cwd):
-    xs = track_x(clip, step=YOLO_FRAME_STRIDE)
+    xs, fit_full_frame = track_x(clip, step=YOLO_FRAME_STRIDE)
     probe = cv2.VideoCapture(str(clip))
     Wd, H, fps = int(probe.get(3)), int(probe.get(4)), probe.get(5)
     probe.release()
@@ -113,17 +150,17 @@ def render_vertical(clip, ass_name, out, cwd):
         raise RuntimeError(f"No se pudo leer el video para renderizar: {clip}")
     frame_step = max(1, int(np.ceil(fps / MAX_RENDER_FPS)))
     output_fps = fps / frame_step
-    cw = min(Wd, int(H * 9 / 16 * FRAMING_SCALE)) // 2 * 2
+    cw = Wd if fit_full_frame else min(Wd, int(H * 9 / 16 * FRAMING_SCALE)) // 2 * 2
     if cw < 2:
         raise RuntimeError("El video tiene dimensiones incompatibles con el recorte vertical.")
     logp = os.path.join(cwd, "ffmpeg_render.log")
     encoders = []
     if gpu_is_safe():
-        encoders.append(["-c:v","h264_nvenc","-preset","p4","-rc","vbr","-cq","19","-b:v","16M",
-                         "-maxrate","18M","-bufsize","36M"])
+        encoders.append(["-c:v","h264_nvenc","-preset","p4","-rc","vbr","-cq","17","-b:v","20M",
+                         "-maxrate","24M","-bufsize","48M"])
     else:
         print("NVENC omitido por seguridad; renderizando en CPU.")
-    encoders.append(["-c:v","libx264","-preset","superfast","-crf","17"])
+    encoders.append(["-c:v","libx264","-preset","superfast","-crf","15"])
 
     last_error = None
     for encoder in encoders:
@@ -149,7 +186,7 @@ def render_vertical(clip, ass_name, out, cwd):
                                 ff.kill()
                                 break
                             last_safety_check = time.monotonic()
-                        x0 = int(np.clip(xs[min(i, len(xs)-1)] - cw / 2, 0, Wd - cw))
+                        x0 = 0 if fit_full_frame else int(np.clip(xs[min(i, len(xs)-1)] - cw / 2, 0, Wd - cw))
                         ff.stdin.write(frame[:, x0:x0 + cw].tobytes())
                     i += 1
                 ff.stdin.close()

@@ -50,9 +50,11 @@ Las transcripciones de hasta 24.000 caracteres generan su resumen global en una 
 
 La frase de contexto del clip se conserva en sus metadatos y se muestra en la Biblioteca, pero ya no se añade como texto incrustado al vídeo. Esta mejora aplica a clips nuevos; los MP4 existentes no se modifican.
 
-El render por CPU usa un preset H.264 más rápido con el mismo CRF de calidad, a cambio de archivos potencialmente más grandes.
+El render H.264 por CPU usa el preset `superfast` para acortar la codificación; los archivos pueden ser más grandes que con presets más lentos.
 
-El reencuadre vertical conserva un 25 % más de anchura de origen que el recorte 9:16 base. El seguimiento suaviza 0,9 segundos de movimiento, ignora oscilaciones pequeñas y limita los paneos a 0,22 anchos de recorte por segundo. Cuando el encuadre amplio deja bandas, se rellenan con una versión oscurecida y desenfocada del vídeo mediante filtros de FFmpeg, sin añadir otro paso de IA ni redimensionar frames en Python.
+El encuadre se adapta al contenido: si no hay exactamente una persona en al menos el 25 % de los fotogramas, o la persona ocupa menos del 22 % del ancho de la fuente en esa proporción de fotogramas, conserva la imagen completa sobre un fondo desenfocado para no cortar escenas, grupos ni actividades. Si hay un sujeto claro y cercano, usa el recorte 9:16 con un 25 % más de anchura de origen. El seguimiento suaviza 0,9 segundos de movimiento, ignora oscilaciones pequeñas y limita los paneos a 0,22 anchos de recorte por segundo.
+
+El render final usa una compresión de mayor calidad (x264 CRF 15 en CPU o NVENC CQ 17 con un máximo de 24 Mbps) y una nitidez menos agresiva para reducir artefactos visibles. Esto puede aumentar el tamaño de los MP4; no añade inferencias ni pasos de IA. Los clips se siguen exportando a 1080×1920 y hasta 30 FPS.
 
 Los clips nuevos se guardan en `Exports/<vídeo>/Clip_01/`, `Clip_02/`, etc.; los archivos creados por versiones anteriores siguen visibles en la biblioteca. El historial ahora muestra el tiempo total y los tiempos medidos de transcripción, análisis, render y metadatos.
 
