@@ -10,6 +10,8 @@ En PowerShell o CMD, desde la carpeta del proyecto:
 .\run_ui.bat
 ```
 
+Para abrir ViralClip con doble clic y sin dejar una ventana de terminal, ejecuta una vez `create_desktop_shortcut.ps1`. Se creará **ViralClip Studio** en el Escritorio. El acceso directo inicia el servidor en CPU-only, espera a que responda y abre el navegador; si ya está activo, abre la instancia existente. Los mensajes de inicio quedan en `Logs/viralclip-launcher.log`.
+
 El modo predeterminado es CPU-only por los bloqueos de GPU registrados en este equipo. Para ejecutarlo explícitamente:
 
 ```powershell
@@ -50,7 +52,7 @@ La frase de contexto del clip se conserva en sus metadatos y se muestra en la Bi
 
 El render por CPU usa un preset H.264 más rápido con el mismo CRF de calidad, a cambio de archivos potencialmente más grandes.
 
-El reencuadre vertical ahora conserva aproximadamente un 10 % más de anchura que el recorte 9:16 anterior y limita la velocidad del seguimiento de cámara. Cuando ese encuadre deja bandas, las rellena con un fondo derivado y suavizado del propio vídeo mediante filtros de FFmpeg, sin agregar otro paso de IA ni redimensionar frames en Python.
+El reencuadre vertical conserva un 25 % más de anchura de origen que el recorte 9:16 base. El seguimiento suaviza 0,9 segundos de movimiento, ignora oscilaciones pequeñas y limita los paneos a 0,22 anchos de recorte por segundo. Cuando el encuadre amplio deja bandas, se rellenan con una versión oscurecida y desenfocada del vídeo mediante filtros de FFmpeg, sin añadir otro paso de IA ni redimensionar frames en Python.
 
 Los clips nuevos se guardan en `Exports/<vídeo>/Clip_01/`, `Clip_02/`, etc.; los archivos creados por versiones anteriores siguen visibles en la biblioteca. El historial ahora muestra el tiempo total y los tiempos medidos de transcripción, análisis, render y metadatos.
 
