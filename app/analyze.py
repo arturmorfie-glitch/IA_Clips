@@ -1,6 +1,7 @@
 import hashlib, json, math, re, requests, tempfile
 from pathlib import Path
 from config import *
+from performance import MAX_LEARNING_ADJUSTMENT
 from hardware import (
     gpu_status,
     ollama_gpu_options,
@@ -113,6 +114,57 @@ def viral_score(c):
     return base * (0.3 + 0.7 * min(max(c.get("self_contained", 0), 0), 1))
 
 
+def learning_adjustment(candidate, prior):
+    adjustment = 0.0
+    for signal, evidence in prior.items():
+        value = candidate.get(signal)
+        if (
+            not isinstance(evidence, dict)
+            or not finite_number(value)
+            or not finite_number(evidence.get("median_score"))
+            or evidence.get("direction") not in (-1, 1)
+            or not finite_number(evidence.get("strength"))
+        ):
+            continue
+        strength = min(max(evidence["strength"], 0.0), 1.0)
+        adjustment += (
+            (value - evidence["median_score"]) / 5
+            * evidence["direction"]
+            * strength
+        )
+    return round(
+        min(max(adjustment, -MAX_LEARNING_ADJUSTMENT), MAX_LEARNING_ADJUSTMENT),
+        1,
+    )
+
+
+def choose_candidates(candidates, top_n, performance_prior=None):
+    prior = performance_prior if isinstance(performance_prior, dict) else {}
+    ranked = sorted(
+        candidates,
+        key=lambda candidate: (
+            candidate["score"] + learning_adjustment(candidate, prior),
+            candidate["score"],
+        ),
+        reverse=True,
+    )
+    chosen = []
+    for minimum_score in (MIN_SCORE, MIN_FALLBACK_SCORE):
+        for candidate in ranked:
+            if candidate["score"] < minimum_score:
+                continue
+            if all(
+                candidate["end"] <= item["start"] or candidate["start"] >= item["end"]
+                for item in chosen
+            ):
+                chosen.append(candidate)
+            if len(chosen) == top_n:
+                break
+        if len(chosen) == top_n:
+            break
+    return chosen
+
+
 def analysis_cache_path(data, top_n, use_gpu=False):
     digest = hashlib.sha256()
     settings = {
@@ -174,14 +226,20 @@ def load_analysis_cache(path):
     except (OSError, json.JSONDecodeError, UnicodeDecodeError) as exc:
         print(f"No se pudo leer la caché de análisis; se recalculará: {exc}")
         return None
-    if not isinstance(cached, dict) or cached.get("version") != ANALYSIS_CACHE_VERSION \
-            or not valid_cached_clips(cached.get("clips")):
+    if not isinstance(cached, dict) or cached.get("version") != ANALYSIS_CACHE_VERSION:
         print(f"Caché de análisis inválida; se recalculará: {path.name}")
         return None
-    return cached["clips"]
+    candidates = cached.get("candidates")
+    if valid_cached_clips(candidates):
+        return candidates
+    clips = cached.get("clips")
+    if not valid_cached_clips(clips):
+        print(f"Caché de análisis inválida; se recalculará: {path.name}")
+        return None
+    return clips
 
 
-def save_analysis_cache(path, clips):
+def save_analysis_cache(path, clips, candidates=None):
     temporary_path = None
     try:
         path.parent.mkdir(parents=True, exist_ok=True)
@@ -189,8 +247,10 @@ def save_analysis_cache(path, clips):
                 mode="w", encoding="utf-8", dir=path.parent, prefix=f".{path.stem}.",
                 suffix=".tmp", delete=False) as temporary_file:
             temporary_path = Path(temporary_file.name)
-            json.dump({"version": ANALYSIS_CACHE_VERSION, "clips": clips},
-                      temporary_file, ensure_ascii=False, separators=(",", ":"))
+            payload = {"version": ANALYSIS_CACHE_VERSION, "clips": clips}
+            if candidates is not None:
+                payload["candidates"] = candidates
+            json.dump(payload, temporary_file, ensure_ascii=False, separators=(",", ":"))
         temporary_path.replace(path)
     except OSError as exc:
         print(f"No se pudo guardar la caché de análisis; el resultado sigue disponible: {exc}")
@@ -201,7 +261,7 @@ def save_analysis_cache(path, clips):
                 print(f"No se pudo limpiar el archivo temporal de caché: {cleanup_error}")
 
 
-def select(data, top_n=TOP_N, use_gpu=False):
+def select(data, top_n=TOP_N, use_gpu=False, performance_prior=None):
     segs = data["segments"]
     if not segs:
         raise RuntimeError("No se encontro voz transcribible. Comprueba que el video tenga una pista de audio con dialogo.")
@@ -209,7 +269,7 @@ def select(data, top_n=TOP_N, use_gpu=False):
     cached = load_analysis_cache(cache_path)
     if cached is not None:
         print(f"Análisis reutilizado desde caché: {cache_path.name}")
-        return cached
+        return choose_candidates(cached, top_n, performance_prior)
 
     gpu_state = {"enabled": use_gpu, "failed": False}
     full_transcript = fmt_segs(segs)
@@ -242,18 +302,7 @@ def select(data, top_n=TOP_N, use_gpu=False):
             else:
                 label = "no "
             print(f"  {label} {c['start']:.0f}-{c['end']:.0f}s ({d:.0f}s) auto={c.get('self_contained',0):.1f} score={c['score']} {c['title'][:45]}")
-    found.sort(key=lambda c: -c["score"])
-    chosen = []
-    for minimum_score in (MIN_SCORE, MIN_FALLBACK_SCORE):
-        for candidate in found:
-            if candidate["score"] < minimum_score:
-                continue
-            if all(candidate["end"] <= item["start"] or candidate["start"] >= item["end"] for item in chosen):
-                chosen.append(candidate)
-            if len(chosen) == top_n:
-                break
-        if len(chosen) == top_n:
-            break
+    chosen = choose_candidates(found, top_n, performance_prior)
     if cacheable and not gpu_state["failed"]:
-        save_analysis_cache(cache_path, chosen)
+        save_analysis_cache(cache_path, chosen, found)
     return chosen

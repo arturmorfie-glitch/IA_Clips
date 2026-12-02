@@ -1,4 +1,4 @@
-import sys, json, shutil, time, re
+import sys, json, shutil, time, re, math, uuid
 from pathlib import Path
 from config import *
 from hardware import OLLAMA_GPU_ENABLED, ollama_gpu_is_safe, release_ollama_models
@@ -8,7 +8,7 @@ from subs import make_ass
 from edit import cut, render_vertical
 from publish import metadata, thumbnail
 
-def process(video, progress=None, max_clips=TOP_N, quality="ultra"):
+def process(video, progress=None, max_clips=TOP_N, quality="ultra", performance_prior=None):
     def update(message):
         if progress:
             progress(message)
@@ -37,7 +37,12 @@ def process(video, progress=None, max_clips=TOP_N, quality="ultra"):
         update("Analizando fragmentos virales")
     stage_start = time.perf_counter()
     try:
-        clips = select(data, top_n=max_clips, use_gpu=use_ollama_gpu)
+        clips = select(
+            data,
+            top_n=max_clips,
+            use_gpu=use_ollama_gpu,
+            performance_prior=performance_prior,
+        )
     finally:
         release_ollama_models((LLM_MODEL,), OLLAMA_URL)
     stage_seconds["analysis"] = round(time.perf_counter() - stage_start, 1)
@@ -69,8 +74,14 @@ def process(video, progress=None, max_clips=TOP_N, quality="ultra"):
         for i, (c, final, txt) in enumerate(rendered, 1):
             update(f"Generando metadatos del clip {i}/{len(rendered)}")
             relative_file = final.relative_to(out_dir).as_posix()
+            signals = {
+                key: min(10.0, max(0.0, float(c[key]))) for key in W
+                if type(c.get(key)) in (int, float)
+                and math.isfinite(c[key])
+            }
             meta = metadata(txt, {"file": relative_file, "start": c["start"], "end": c["end"],
-                                  "score": c["score"], "context": c.get("context_line", "")},
+                                  "score": c["score"], "context": c.get("context_line", ""),
+                                  "clip_id": uuid.uuid4().hex, "signals": signals},
                             c.get("title", ""))
             thumbnail(final, 1.0, final.with_suffix(".jpg"))
             final.with_suffix(".json").write_text(json.dumps(meta, ensure_ascii=False, indent=2), encoding="utf-8")

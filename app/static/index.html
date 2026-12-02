@@ -6,7 +6,7 @@
   <meta name="theme-color" content="#080a10">
   <meta name="description" content="ViralClip Studio convierte tus vídeos en clips verticales listos para publicar.">
   <title>ViralClip Studio</title>
-  <link rel="stylesheet" href="/static/styles.css?v=studio-refresh-2">
+  <link rel="stylesheet" href="/static/styles.css?v=viralloop-1">
 </head>
 <body>
   <aside class="sidebar" aria-label="Navegación principal">
@@ -24,6 +24,9 @@
       </button>
       <button class="nav-item" data-view="jobs" type="button" aria-label="Trabajos">
         <span class="nav-icon" aria-hidden="true">◷</span><span class="nav-label">Trabajos</span>
+      </button>
+      <button class="nav-item" data-view="performance" type="button" aria-label="Rendimiento">
+        <span class="nav-icon" aria-hidden="true">↗</span><span class="nav-label">Rendimiento</span>
       </button>
     </nav>
     <div class="sidebar-bottom">
@@ -146,9 +149,123 @@
       </div>
       <div id="jobsList" class="jobs-list"></div>
     </section>
+
+    <section class="view" id="performanceView" aria-label="Aprendizaje del rendimiento">
+      <div class="performance-heading">
+        <div>
+          <p class="eyebrow">VIRALLOOP <span>/ APRENDIZAJE</span></p>
+          <h2>Tu audiencia deja pistas.</h2>
+          <p class="section-description">Registra resultados reales y descubre qué señales de tus clips merecen repetirse.</p>
+        </div>
+        <span class="privacy-badge"><span aria-hidden="true">◈</span> MÉTRICAS LOCALES</span>
+      </div>
+
+      <div class="performance-stats" aria-label="Resumen de rendimiento">
+        <article class="performance-stat">
+          <span>REPRODUCCIONES</span><strong id="performanceViews">0</strong>
+          <small>Suma de las plataformas registradas</small>
+        </article>
+        <article class="performance-stat">
+          <span>RETENCIÓN MEDIA</span><strong id="performanceRetention">—</strong>
+          <small>Promedio de visualización frente a la duración</small>
+        </article>
+        <article class="performance-stat">
+          <span>TASA DE INTERACCIÓN</span><strong id="performanceEngagement">—</strong>
+          <small>Acciones registradas por reproducción</small>
+        </article>
+        <article class="performance-stat">
+          <span>CLIPS MEDIDOS</span><strong id="performanceTracked">0</strong>
+          <small id="performanceObservations">Sin mediciones aún</small>
+        </article>
+      </div>
+
+      <div class="performance-grid">
+        <section class="performance-panel insights-panel">
+          <p class="eyebrow">LECTURA DE RESULTADOS</p>
+          <h3>Patrones de tu contenido</h3>
+          <p class="performance-note" id="performanceInsightNote">Las recomendaciones aparecerán cuando haya suficientes resultados comparables.</p>
+          <div class="performance-insights" id="performanceInsights"></div>
+        </section>
+
+        <section class="performance-panel">
+          <p class="eyebrow">REGISTRA UNA MEDICIÓN</p>
+          <h3>¿Cómo le fue a este clip?</h3>
+          <form id="performanceForm" class="performance-form">
+            <label class="performance-field field-wide">Clip
+              <select id="performanceClip" required></select>
+            </label>
+            <div class="performance-field-row">
+              <label class="performance-field">Plataforma
+                <select id="performancePlatform" required>
+                  <option value="tiktok">TikTok</option>
+                  <option value="instagram_reels">Instagram Reels</option>
+                  <option value="youtube_shorts">YouTube Shorts</option>
+                  <option value="other">Otra</option>
+                </select>
+              </label>
+              <label class="performance-field">Fecha de medición
+                <input id="performanceDate" type="date" required>
+              </label>
+            </div>
+            <div class="performance-field-row">
+              <label class="performance-field">Reproducciones
+                <input id="performanceViewsInput" type="number" min="0" max="1000000000000" step="1" required>
+              </label>
+              <label class="performance-field">Me gusta
+                <input id="performanceLikesInput" type="number" min="0" max="1000000000000" step="1" value="0">
+              </label>
+            </div>
+            <div class="performance-field-row">
+              <label class="performance-field">Comentarios
+                <input id="performanceCommentsInput" type="number" min="0" max="1000000000000" step="1" value="0">
+              </label>
+              <label class="performance-field">Compartidos
+                <input id="performanceSharesInput" type="number" min="0" max="1000000000000" step="1" value="0">
+              </label>
+            </div>
+            <div class="performance-field-row">
+              <label class="performance-field">Guardados
+                <input id="performanceSavesInput" type="number" min="0" max="1000000000000" step="1" value="0">
+              </label>
+              <label class="performance-field">Promedio visto (segundos)
+                <input id="performanceWatchInput" type="number" min="0" max="86400" step="0.1" placeholder="Opcional">
+              </label>
+            </div>
+            <small class="performance-hint">El tiempo promedio visto habilita comparaciones de retención. Al volver a registrar el mismo clip y plataforma, se actualizan sus métricas.</small>
+            <button class="generate-button performance-save" id="savePerformanceButton" type="submit" disabled>
+              <span>Guardar resultados</span><span class="arrow" aria-hidden="true">↗</span>
+            </button>
+          </form>
+        </section>
+      </div>
+
+      <section class="performance-panel performance-import">
+        <div>
+          <p class="eyebrow">CARGA POR LOTES</p>
+          <h3>Importa tus métricas con CSV</h3>
+          <p class="section-description">Descarga la plantilla, completa la fecha como YYYY-MM-DD y usa tiktok, instagram_reels, youtube_shorts u other como plataforma. No se conecta a tus cuentas.</p>
+        </div>
+        <div class="performance-import-actions">
+          <a class="secondary-button" href="/api/performance/template">Descargar plantilla</a>
+          <input id="performanceCsvInput" type="file" accept=".csv,text/csv" hidden>
+          <button class="secondary-button" id="choosePerformanceCsv" type="button">Elegir CSV</button>
+          <button class="primary-button" id="importPerformanceCsv" type="button" disabled>Importar métricas</button>
+        </div>
+      </section>
+
+      <section class="performance-panel performance-history">
+        <div class="performance-panel-heading">
+          <div><p class="eyebrow">SEGUIMIENTO LOCAL</p><h3>Últimos resultados</h3></div>
+          <span class="activity-badge"><span></span> ACTUALIZABLES</span>
+        </div>
+        <div class="performance-records" id="performanceRecords">
+          <div class="empty-state"><span>◇</span><p>Aún no registras resultados publicados.</p></div>
+        </div>
+      </section>
+    </section>
   </main>
 
   <div class="toast" id="toast" role="status" aria-live="polite"></div>
-  <script src="/static/app.js"></script>
+  <script src="/static/app.js?v=viralloop-1"></script>
 </body>
 </html>

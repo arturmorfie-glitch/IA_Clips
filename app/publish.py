@@ -36,7 +36,9 @@ Texto:
     r = requests.post(OLLAMA_URL, json={"model": META_MODEL, "stream": False, "format": "json",
         "keep_alive": "5m", "options": {"temperature": 0.2, **ollama_gpu_options()},
         "messages": [{"role": "user", "content": p}]}, timeout=300)
-    return clean({**base, **json.loads(r.json()["message"]["content"])})
+    generated = json.loads(r.json()["message"]["content"])
+    metadata_fields = ("title", "description", "hashtags", "thumb_text")
+    return clean({**base, **{key: generated[key] for key in metadata_fields if key in generated}})
 
 def thumbnail(video, t, out):
     subprocess.run(["ffmpeg", "-y", "-ss", str(t), "-i", str(video), "-frames:v", "1", "-q:v", "2", str(out)],

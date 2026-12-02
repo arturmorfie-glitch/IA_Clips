@@ -97,6 +97,15 @@ La interfaz permite:
 - abrir o descargar los MP4 exportados
 - eliminar clips individuales de la Biblioteca (se conserva el vídeo original y el resto de clips)
 - consultar el estado de NVIDIA/CUDA y Ollama
+- registrar reproducciones e interacciones por clip y plataforma, e importar métricas mediante CSV
+
+### ViralLoop: aprendizaje con resultados reales
+
+La sección **Rendimiento** guarda las métricas en `Logs/viralclip.db`; no conecta ni publica en tus cuentas. Registra el último total acumulado de cada clip por plataforma. Si vuelves a guardar la misma combinación de clip y plataforma, sus valores se actualizan, evitando sumar snapshots repetidos.
+
+La plantilla CSV descarga una fila identificada para cada clip disponible. Conserva las columnas `project`, `clip_file` y `clip_id`, indica la plataforma (`tiktok`, `instagram_reels`, `youtube_shorts` u `other`) y la fecha como `YYYY-MM-DD`; completa reproducciones e interacciones, y agrega `average_watch_seconds` cuando la plataforma lo proporcione. La retención se calcula comparando ese promedio con la duración del clip. Las comparaciones requieren al menos seis clips con señales y retención; son patrones descriptivos, no garantías ni pruebas de causalidad.
+
+Cuando una señal muestra una diferencia de retención de al menos cinco puntos, con tres o más clips y 300 reproducciones por grupo, ViralLoop la usa para ajustar suavemente el orden de los candidatos futuros. El ajuste total se limita a ±3 puntos y solo afecta candidatos que ya superaron los filtros existentes de contexto, duración y calidad; no agrega clips ni relaja esos filtros. Al volver a procesar un proyecto, sus métricas anteriores se excluyen del aprendizaje de ese mismo proyecto.
 
 ## Requisitos
 

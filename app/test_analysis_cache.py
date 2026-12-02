@@ -113,6 +113,38 @@ class AnalysisCacheTests(unittest.TestCase):
             json.loads(cache_path.read_text(encoding="utf-8"))["clips"]
         ))
 
+    def test_performance_prior_reranks_cached_candidates_without_reanalysis(self):
+        cache_path = analyze.analysis_cache_path(self.transcript, top_n=1)
+        low_hook = {"start": 0, "end": 40, "score": 80, "title": "Gancho bajo", "hook": 2}
+        high_hook = {"start": 0, "end": 40, "score": 80, "title": "Gancho alto", "hook": 8}
+        cache_path.parent.mkdir(parents=True, exist_ok=True)
+        cache_path.write_text(json.dumps({
+            "version": analyze.ANALYSIS_CACHE_VERSION,
+            "clips": [low_hook],
+            "candidates": [low_hook, high_hook],
+        }), encoding="utf-8")
+        prior = {"hook": {"median_score": 5, "direction": 1, "strength": 1}}
+
+        with patch.object(analyze, "summarize_once", side_effect=AssertionError("summary cache miss")), \
+                patch.object(analyze, "chat", side_effect=AssertionError("analysis cache miss")):
+            result = analyze.select(self.transcript, top_n=1, performance_prior=prior)
+
+        self.assertEqual(result[0]["title"], "Gancho alto")
+
+    def test_performance_prior_cannot_rescue_candidates_below_quality_floor(self):
+        candidate = {
+            "start": 0,
+            "end": 40,
+            "score": analyze.MIN_FALLBACK_SCORE - 1,
+            "title": "Puntuación baja",
+            "hook": 10,
+        }
+        prior = {"hook": {"median_score": 0, "direction": 1, "strength": 1}}
+
+        result = analyze.choose_candidates([candidate], top_n=1, performance_prior=prior)
+
+        self.assertEqual(result, [])
+
     def test_cache_validation_rejects_boolean_timestamps(self):
         clip = {"start": True, "end": 40, "score": 80, "title": "Clip"}
         self.assertFalse(analyze.valid_cached_clips([clip]))

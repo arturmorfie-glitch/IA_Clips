@@ -1,4 +1,4 @@
-const state = { file: null };
+const state = { file: null, performanceRecords: [] };
 
 function toast(message) {
   const element = document.getElementById("toast");
@@ -177,6 +177,173 @@ async function loadLibrary() {
   }));
 }
 
+function formatMetric(value) {
+  return new Intl.NumberFormat("es-MX", { maximumFractionDigits: 1 }).format(value);
+}
+
+function formatDate(value) {
+  const [year, month, day] = String(value || "").split("-");
+  return year && month && day ? `${day}/${month}/${year}` : "—";
+}
+
+function performanceClipKey(project, clipFile, clipId) {
+  return JSON.stringify([project, clipFile, clipId]);
+}
+
+function todayLocalDate() {
+  const value = new Date();
+  return [
+    value.getFullYear(),
+    String(value.getMonth() + 1).padStart(2, "0"),
+    String(value.getDate()).padStart(2, "0"),
+  ].join("-");
+}
+
+function responseError(data, fallback) {
+  if (typeof data.detail === "string") return data.detail;
+  if (Array.isArray(data.detail)) return data.detail.map(item => item.msg).join(". ");
+  return fallback;
+}
+
+function renderPerformanceInsights(insights) {
+  const container = document.getElementById("performanceInsights");
+  container.replaceChildren();
+  if (!insights.length) return;
+
+  insights.forEach(insight => {
+    const card = document.createElement("article");
+    card.className = "insight-card";
+    const title = document.createElement("strong");
+    title.textContent = `Señal a observar: ${insight.label}`;
+    const detail = document.createElement("p");
+    detail.textContent = `Retención media: ${formatMetric(insight.higher_retention_pct)}% en clips con puntuación alta y ${formatMetric(insight.lower_retention_pct)}% en clips con puntuación más baja.`;
+    const sample = document.createElement("small");
+    sample.textContent = `${insight.higher_sample} vs. ${insight.lower_sample} clips · relación descriptiva, no causal`;
+    card.append(title, detail, sample);
+    container.append(card);
+  });
+}
+
+function renderPerformanceRecords(records) {
+  const container = document.getElementById("performanceRecords");
+  container.replaceChildren();
+  if (!records.length) {
+    const empty = document.createElement("div");
+    empty.className = "empty-state";
+    const icon = document.createElement("span");
+    icon.textContent = "◇";
+    const text = document.createElement("p");
+    text.textContent = "Aún no registras resultados publicados.";
+    empty.append(icon, text);
+    container.append(empty);
+    return;
+  }
+
+  records.forEach(record => {
+    const row = document.createElement("article");
+    row.className = "performance-record";
+    const main = document.createElement("div");
+    main.className = "performance-record-main";
+    const title = document.createElement("strong");
+    title.textContent = record.title;
+    const date = document.createElement("small");
+    date.textContent = `${record.platform_label} · ${formatDate(record.measured_on)}`;
+    main.append(title, date);
+    row.append(main);
+
+    [
+      ["REPRODUCCIONES", formatMetric(record.views)],
+      ["RETENCIÓN", record.retention_pct == null ? "—" : `${formatMetric(record.retention_pct)}%`],
+      ["INTERACCIÓN", record.engagement_pct == null ? "—" : `${formatMetric(record.engagement_pct)}%`],
+      ["DURACIÓN", record.duration_seconds == null ? "—" : `${formatMetric(record.duration_seconds)} s`],
+    ].forEach(([label, value]) => {
+      const metric = document.createElement("div");
+      metric.className = "performance-record-metric";
+      const metricLabel = document.createElement("span");
+      metricLabel.textContent = label;
+      const metricValue = document.createElement("strong");
+      metricValue.textContent = value;
+      metric.append(metricLabel, metricValue);
+      row.append(metric);
+    });
+    container.append(row);
+  });
+}
+
+async function loadPerformance() {
+  try {
+    const response = await fetch("/api/performance");
+    const data = await response.json();
+    if (!response.ok) throw new Error(responseError(data, "No se pudieron cargar las métricas"));
+
+    const summary = data.summary;
+    document.getElementById("performanceViews").textContent = formatMetric(summary.views);
+    document.getElementById("performanceRetention").textContent =
+      summary.average_retention_pct == null ? "—" : `${formatMetric(summary.average_retention_pct)}%`;
+    document.getElementById("performanceEngagement").textContent =
+      summary.engagement_pct == null ? "—" : `${formatMetric(summary.engagement_pct)}%`;
+    document.getElementById("performanceTracked").textContent = formatMetric(summary.tracked_clips);
+    const observationLabel = summary.observations === 1 ? "medición" : "mediciones";
+    document.getElementById("performanceObservations").textContent =
+      `${formatMetric(summary.observations)} ${observationLabel} · ${formatMetric(summary.platforms)} plataforma${summary.platforms === 1 ? "" : "s"}`;
+    document.getElementById("performanceInsightNote").textContent = summary.insight_note;
+    renderPerformanceInsights(summary.insights);
+    renderPerformanceRecords(data.records);
+    state.performanceRecords = data.records;
+
+    const select = document.getElementById("performanceClip");
+    const selected = select.selectedOptions[0];
+    const selectedKey = selected?.dataset.project
+      ? performanceClipKey(selected.dataset.project, selected.dataset.clipFile, selected.dataset.clipId)
+      : "";
+    select.replaceChildren();
+    const placeholder = document.createElement("option");
+    placeholder.value = "";
+    placeholder.textContent = data.clips.length ? "Selecciona un clip…" : "Primero genera un clip";
+    placeholder.disabled = true;
+    placeholder.selected = true;
+    select.append(placeholder);
+
+    data.clips.forEach(clip => {
+      const option = document.createElement("option");
+      option.value = performanceClipKey(clip.project, clip.clip_file, clip.clip_id);
+      option.dataset.project = clip.project;
+      option.dataset.clipFile = clip.clip_file;
+      option.dataset.clipId = clip.clip_id;
+      option.textContent = `${clip.title} · ${clip.duration_seconds == null ? "duración n/d" : `${formatMetric(clip.duration_seconds)} s`}`;
+      select.append(option);
+      if (option.value === selectedKey) option.selected = true;
+    });
+    if (selectedKey && !data.clips.some(clip => performanceClipKey(clip.project, clip.clip_file, clip.clip_id) === selectedKey)) {
+      placeholder.selected = true;
+    }
+    document.getElementById("savePerformanceButton").disabled = data.clips.length === 0;
+    prefillPerformanceEntry();
+  } catch (error) {
+    toast(`No se pudo cargar ViralLoop: ${error.message}`);
+  }
+}
+
+function prefillPerformanceEntry() {
+  const selected = document.getElementById("performanceClip").selectedOptions[0];
+  if (!selected?.dataset.project) return;
+  const platform = document.getElementById("performancePlatform").value;
+  const record = state.performanceRecords.find(item =>
+    item.project === selected.dataset.project
+    && item.clip_file === selected.dataset.clipFile
+    && item.clip_id === selected.dataset.clipId
+    && item.platform === platform
+  );
+  document.getElementById("performanceViewsInput").value = record ? String(record.views) : "";
+  document.getElementById("performanceLikesInput").value = record ? String(record.likes) : "0";
+  document.getElementById("performanceCommentsInput").value = record ? String(record.comments) : "0";
+  document.getElementById("performanceSharesInput").value = record ? String(record.shares) : "0";
+  document.getElementById("performanceSavesInput").value = record ? String(record.saves) : "0";
+  document.getElementById("performanceWatchInput").value =
+    record?.average_watch_seconds == null ? "" : String(record.average_watch_seconds);
+  document.getElementById("performanceDate").value = record?.measured_on || todayLocalDate();
+}
+
 function escapeHtml(value) {
   const element = document.createElement("span");
   element.textContent = value == null ? "" : String(value);
@@ -224,18 +391,105 @@ document.querySelectorAll(".nav-item").forEach(button => button.addEventListener
   document.querySelectorAll(".nav-item").forEach(item => item.classList.remove("active"));
   button.classList.add("active");
   document.querySelectorAll(".view").forEach(view => view.classList.remove("active"));
-  const names = { studio: ["studioView", "Crear clips virales"], library: ["libraryView", "Biblioteca"], jobs: ["jobsView", "Trabajos"] };
+  const names = {
+    studio: ["studioView", "Crear clips virales"],
+    library: ["libraryView", "Biblioteca"],
+    jobs: ["jobsView", "Trabajos"],
+    performance: ["performanceView", "Rendimiento"],
+  };
   const [viewId, title] = names[button.dataset.view];
   document.getElementById(viewId).classList.add("active");
   document.getElementById("pageTitle").textContent = title;
   if (viewId === "libraryView") loadLibrary();
   if (viewId === "jobsView") loadJobs();
+  if (viewId === "performanceView") loadPerformance();
 }));
+
+const performanceForm = document.getElementById("performanceForm");
+document.getElementById("performanceClip").addEventListener("change", prefillPerformanceEntry);
+document.getElementById("performancePlatform").addEventListener("change", prefillPerformanceEntry);
+performanceForm.addEventListener("submit", async event => {
+  event.preventDefault();
+  const selected = document.getElementById("performanceClip").selectedOptions[0];
+  if (!selected || !selected.dataset.project) return;
+  const button = document.getElementById("savePerformanceButton");
+  button.disabled = true;
+  button.querySelector("span").textContent = "Guardando resultados…";
+  const averageWatch = document.getElementById("performanceWatchInput").value;
+  const payload = {
+    project: selected.dataset.project,
+    clip_file: selected.dataset.clipFile,
+    clip_id: selected.dataset.clipId,
+    platform: document.getElementById("performancePlatform").value,
+    measured_on: document.getElementById("performanceDate").value,
+    views: Number(document.getElementById("performanceViewsInput").value),
+    likes: Number(document.getElementById("performanceLikesInput").value || 0),
+    comments: Number(document.getElementById("performanceCommentsInput").value || 0),
+    shares: Number(document.getElementById("performanceSharesInput").value || 0),
+    saves: Number(document.getElementById("performanceSavesInput").value || 0),
+    average_watch_seconds: averageWatch ? Number(averageWatch) : null,
+  };
+  try {
+    const response = await fetch("/api/performance", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(payload),
+    });
+    const data = await response.json();
+    if (!response.ok) throw new Error(responseError(data, "No se pudieron guardar las métricas"));
+    toast(data.updated ? "Resultados actualizados para este clip" : "Resultados guardados localmente");
+    document.getElementById("performanceViewsInput").value = "";
+    document.getElementById("performanceLikesInput").value = "0";
+    document.getElementById("performanceCommentsInput").value = "0";
+    document.getElementById("performanceSharesInput").value = "0";
+    document.getElementById("performanceSavesInput").value = "0";
+    document.getElementById("performanceWatchInput").value = "";
+    await loadPerformance();
+  } catch (error) {
+    toast(error.message);
+  } finally {
+    button.querySelector("span").textContent = "Guardar resultados";
+    button.disabled = !document.getElementById("performanceClip").options.length
+      || document.getElementById("performanceClip").options.length === 1;
+  }
+});
+
+const performanceDate = document.getElementById("performanceDate");
+performanceDate.value = todayLocalDate();
+
+const performanceCsvInput = document.getElementById("performanceCsvInput");
+const importPerformanceCsv = document.getElementById("importPerformanceCsv");
+document.getElementById("choosePerformanceCsv").addEventListener("click", () => performanceCsvInput.click());
+performanceCsvInput.addEventListener("change", () => {
+  importPerformanceCsv.disabled = !performanceCsvInput.files.length;
+});
+importPerformanceCsv.addEventListener("click", async () => {
+  if (!performanceCsvInput.files.length) return;
+  importPerformanceCsv.disabled = true;
+  const originalLabel = importPerformanceCsv.textContent;
+  importPerformanceCsv.textContent = "Importando…";
+  const form = new FormData();
+  form.append("file", performanceCsvInput.files[0]);
+  try {
+    const response = await fetch("/api/performance/import", { method: "POST", body: form });
+    const data = await response.json();
+    if (!response.ok) throw new Error(responseError(data, "No se pudo importar el CSV"));
+    toast(`${data.imported} nuevas · ${data.updated} actualizadas`);
+    performanceCsvInput.value = "";
+    await loadPerformance();
+  } catch (error) {
+    toast(error.message);
+  } finally {
+    importPerformanceCsv.textContent = originalLabel;
+    importPerformanceCsv.disabled = !performanceCsvInput.files.length;
+  }
+});
 
 document.getElementById("refreshButton").addEventListener("click", () => {
   loadStatus();
   loadJobs();
   loadLibrary();
+  loadPerformance();
   toast("Información actualizada");
 });
 
