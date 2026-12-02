@@ -3,60 +3,104 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="theme-color" content="#080a10">
+  <meta name="description" content="ViralClip Studio convierte tus vídeos en clips verticales listos para publicar.">
   <title>ViralClip Studio</title>
-  <link rel="stylesheet" href="/static/styles.css">
+  <link rel="stylesheet" href="/static/styles.css?v=studio-refresh-2">
 </head>
 <body>
-  <aside class="sidebar">
+  <aside class="sidebar" aria-label="Navegación principal">
     <div class="brand">
-      <div class="brand-mark">V</div>
-      <div><strong>ViralClip</strong><span>Studio</span></div>
+      <div class="brand-mark" aria-hidden="true"><span>V</span><i></i></div>
+      <div class="brand-copy"><strong>ViralClip</strong><span>STUDIO / CREATIVE ENGINE</span></div>
     </div>
-    <nav>
-      <button class="nav-item active" data-view="studio">
-        <span class="nav-icon">✦</span><span>Crear clips</span>
+    <p class="side-caption">ESPACIO DE TRABAJO</p>
+    <nav aria-label="Secciones">
+      <button class="nav-item active" data-view="studio" type="button" aria-label="Crear clips">
+        <span class="nav-icon" aria-hidden="true">✦</span><span class="nav-label">Crear clips</span>
       </button>
-      <button class="nav-item" data-view="library">
-        <span class="nav-icon">▦</span><span>Biblioteca</span>
+      <button class="nav-item" data-view="library" type="button" aria-label="Biblioteca">
+        <span class="nav-icon" aria-hidden="true">▦</span><span class="nav-label">Biblioteca</span>
       </button>
-      <button class="nav-item" data-view="jobs">
-        <span class="nav-icon">◷</span><span>Trabajos</span>
+      <button class="nav-item" data-view="jobs" type="button" aria-label="Trabajos">
+        <span class="nav-icon" aria-hidden="true">◷</span><span class="nav-label">Trabajos</span>
       </button>
     </nav>
-    <div class="hardware-card">
-      <div class="status-line"><span class="pulse"></span><span id="gpuName">Detectando GPU</span></div>
-      <div class="status-detail" id="ollamaStatus">Conectando con Ollama...</div>
+    <div class="sidebar-bottom">
+      <div class="hardware-card">
+        <div class="hardware-kicker"><span class="pulse"></span><span>HARDWARE / LIVE</span></div>
+        <div class="status-line"><span id="gpuName">Detectando GPU</span></div>
+        <div class="status-detail" id="ollamaStatus" aria-live="polite">Conectando con Ollama...</div>
+      </div>
+      <div class="sidebar-foot"><span aria-hidden="true">◈</span> PROCESAMIENTO LOCAL</div>
     </div>
   </aside>
 
   <main>
     <header>
-      <div>
-        <p class="eyebrow">ESPACIO DE TRABAJO</p>
+      <div class="page-heading">
+        <p class="eyebrow">VIRALCLIP <span>/</span> WORKSPACE</p>
         <h1 id="pageTitle">Crear clips virales</h1>
       </div>
-      <button class="icon-button" id="refreshButton" title="Actualizar">↻</button>
+      <div class="header-actions">
+        <span class="session-pill"><span aria-hidden="true"></span> STUDIO ACTIVO</span>
+        <button class="icon-button" id="refreshButton" type="button" title="Actualizar" aria-label="Actualizar información">↻</button>
+      </div>
     </header>
 
     <section class="view active" id="studioView">
+      <div class="studio-intro">
+        <div>
+          <p class="eyebrow">CREATIVE WORKFLOW <span>/ 01</span></p>
+          <p class="studio-tagline">Tu historia. <em>En su mejor formato.</em></p>
+        </div>
+        <div class="workflow-track" aria-label="Flujo de trabajo: carga, ajuste y creación">
+          <span class="workflow-step current"><i>01</i> CARGA</span>
+          <span class="workflow-line"></span>
+          <span class="workflow-step"><i>02</i> AJUSTA</span>
+          <span class="workflow-line"></span>
+          <span class="workflow-step"><i>03</i> CREA</span>
+        </div>
+      </div>
+
       <div class="hero-grid">
-        <div class="upload-card" id="dropZone">
+        <div class="upload-card" id="dropZone" role="region" aria-label="Carga de vídeo">
           <input type="file" id="fileInput" accept="video/*" hidden>
-          <div class="upload-icon">↑</div>
-          <h2>Arrastra tu vídeo aquí</h2>
-          <p>MP4, MOV, MKV, AVI o WebM</p>
-          <button class="primary-button" id="chooseButton">Elegir archivo</button>
+          <div class="upload-orbit" aria-hidden="true">
+            <span class="orbit orbit-one"></span>
+            <span class="orbit orbit-two"></span>
+            <div class="upload-icon"><span>↑</span></div>
+            <span class="orbit-spark spark-one"></span>
+            <span class="orbit-spark spark-two"></span>
+          </div>
+          <div class="upload-copy">
+            <p class="eyebrow">01 <span>/</span> FUENTE DE VÍDEO</p>
+            <h2>CLIPS <br>empieza con una historia.</h2>
+            <p class="upload-description">Arrastra tu vídeo a este espacio o selecciónalo desde tu equipo.</p>
+            <button class="primary-button" id="chooseButton" type="button">
+              <span class="button-glyph" aria-hidden="true">↥</span> Elegir vídeo
+            </button>
+            <div class="format-strip" aria-label="Formatos admitidos">
+              <span>MP4</span><span>MOV</span><span>MKV</span><span>AVI</span><span>WEBM</span>
+            </div>
+          </div>
           <div class="file-chip hidden" id="fileChip">
             <span class="file-type">MP4</span>
             <div><strong id="fileName"></strong><small id="fileSize"></small></div>
-            <button id="removeFile" aria-label="Quitar archivo">×</button>
+            <button id="removeFile" type="button" aria-label="Quitar archivo">×</button>
           </div>
+          <span class="upload-corner corner-top" aria-hidden="true"></span>
+          <span class="upload-corner corner-bottom" aria-hidden="true"></span>
         </div>
 
         <div class="settings-card">
           <div class="settings-heading">
-            <div><p class="eyebrow">CONFIGURACIÓN</p><h2>Aspecto creativo</h2></div>
-            <span class="ai-badge">IA</span>
+            <div>
+              <p class="eyebrow">02 <span>/</span> DIRECCIÓN CREATIVA</p>
+              <h2>Define el resultado</h2>
+              <p class="settings-description">Ajusta el formato de salida antes de que la IA encuentre los momentos clave.</p>
+            </div>
+            <span class="ai-badge"><span aria-hidden="true">✦</span> IA LOCAL</span>
           </div>
           <label>Objetivo de clips
             <select id="clipCount"><option value="3">3 clips</option><option value="5" selected>5 clips</option><option value="8">8 clips</option></select>
@@ -68,38 +112,43 @@
           <label>Estilo de subtítulos
             <select id="subtitles"><option>Hormozi · palabras resaltadas</option></select>
           </label>
-          <button class="generate-button" id="generateButton" disabled>
-            <span>Generar clips</span><span class="arrow">→</span>
+          <button class="generate-button" id="generateButton" type="button" disabled>
+            <span>Generar clips</span><span class="arrow" aria-hidden="true">↗</span>
           </button>
+          <p class="settings-footnote"><span aria-hidden="true">◈</span> Tu vídeo se procesa localmente en este equipo.</p>
         </div>
       </div>
+
       <div class="process-preview">
-        <div class="preview-title"><div><p class="eyebrow">RESULTADO</p><h2>Procesamiento reciente</h2></div></div>
+        <div class="preview-title">
+          <div><p class="eyebrow">03 <span>/</span> ACTIVIDAD</p><h2>Tu estudio, en movimiento</h2></div>
+          <span class="activity-badge"><span></span> HISTORIAL LOCAL</span>
+        </div>
         <div id="recentJobs" class="recent-jobs">
           <div class="empty-state"><span>◇</span><p>Los nuevos trabajos aparecerán aquí.</p></div>
         </div>
       </div>
     </section>
 
-    <section class="view" id="libraryView">
+    <section class="view" id="libraryView" aria-label="Biblioteca de clips">
       <div class="library-toolbar">
-        <div><p class="eyebrow">EXPORTACIONES</p><h2>Todos los clips</h2></div>
-        <span id="clipCounter">0 clips</span>
+        <div><p class="eyebrow">TU ARCHIVO CREATIVO</p><h2>Todos los clips</h2><p class="section-description">Cada momento listo para volver a publicar.</p></div>
+        <span class="counter-pill" id="clipCounter">0 clips</span>
       </div>
       <div id="libraryGrid" class="library-grid">
         <div class="empty-state large"><span>▦</span><p>Aún no hay clips exportados.</p></div>
       </div>
     </section>
 
-    <section class="view" id="jobsView">
+    <section class="view" id="jobsView" aria-label="Historial de trabajos">
       <div class="library-toolbar">
-        <div><p class="eyebrow">HISTORIAL</p><h2>Trabajos</h2></div>
+        <div><p class="eyebrow">CENTRO DE PROCESAMIENTO</p><h2>Trabajos</h2><p class="section-description">Sigue el estado de cada vídeo en tu cola local.</p></div>
       </div>
       <div id="jobsList" class="jobs-list"></div>
     </section>
   </main>
 
-  <div class="toast" id="toast"></div>
+  <div class="toast" id="toast" role="status" aria-live="polite"></div>
   <script src="/static/app.js"></script>
 </body>
 </html>
