@@ -1,4 +1,10 @@
-const state = { file: null, performanceRecords: [] };
+const state = {
+  file: null,
+  performanceRecords: [],
+  publishingClips: [],
+  publishingProviders: [],
+  publishingSelectedKey: "",
+};
 
 function toast(message) {
   const element = document.getElementById("toast");
@@ -324,6 +330,419 @@ async function loadPerformance() {
   }
 }
 
+const publishingStatusLabels = {
+  queued: "En cola",
+  uploading: "Subiendo",
+  published: "Publicado",
+  failed: "Revisar",
+  interrupted: "Interrumpido",
+};
+
+const providerCredentialFields = {
+  youtube: [
+    ["client_id", "Client ID de Google", "text"],
+    ["client_secret", "Client secret de Google", "password"],
+  ],
+  instagram: [
+    ["app_id", "App ID de Meta", "text"],
+    ["app_secret", "App secret de Meta", "password"],
+    ["graph_api_version", "Versión Graph API", "text"],
+  ],
+  tiktok: [
+    ["client_key", "Client key de TikTok", "text"],
+    ["client_secret", "Client secret de TikTok", "password"],
+  ],
+};
+
+function publishingElement(tag, className, text) {
+  const element = document.createElement(tag);
+  if (className) element.className = className;
+  if (text != null) element.textContent = text;
+  return element;
+}
+
+function renderPublishingProviders(providers) {
+  const container = document.getElementById("publishingProviders");
+  container.replaceChildren();
+  providers.forEach(provider => {
+    const card = publishingElement("article", "publishing-provider");
+    const header = publishingElement("div", "publishing-provider-heading");
+    const identity = publishingElement("div");
+    identity.append(
+      publishingElement("strong", "", provider.label),
+      publishingElement(
+        "small",
+        "",
+        provider.account
+          ? `Conectada como ${provider.account.username}`
+          : provider.configured ? "Credenciales guardadas · cuenta pendiente" : "Configura tu aplicación de desarrollador"
+      )
+    );
+    const badge = publishingElement(
+      "span",
+      `provider-status ${provider.connected ? "connected" : ""}`,
+      provider.connected ? "CONECTADA" : provider.configured ? "LISTA PARA AUTORIZAR" : "CONFIGURAR"
+    );
+    header.append(identity, badge);
+    card.append(header);
+
+    const credentialForm = publishingElement("form", "provider-config-form");
+    credentialForm.dataset.platform = provider.platform;
+    if (provider.configured) {
+      const details = publishingElement("details", "provider-config-details");
+      details.append(publishingElement("summary", "", "Ver instrucciones o cambiar credenciales"));
+      providerCredentialFields[provider.platform].forEach(([name, label, type]) => {
+        const field = publishingElement("label", "provider-config-field", label);
+        const input = document.createElement("input");
+        input.name = name;
+        input.type = type;
+        input.required = false;
+        input.autocomplete = "off";
+        if (name === "graph_api_version") input.value = "v27.0";
+        field.append(input);
+        details.append(field);
+      });
+      details.append(publishingElement(
+        "small",
+        "provider-callback",
+        `Registra este callback en el portal de desarrolladores: ${provider.callback_url}`
+      ));
+      details.addEventListener("toggle", () => {
+        details.querySelectorAll("input").forEach(input => {
+          input.required = details.open;
+        });
+      });
+      credentialForm.append(details);
+    } else {
+      providerCredentialFields[provider.platform].forEach(([name, label, type]) => {
+        const field = publishingElement("label", "provider-config-field", label);
+        const input = document.createElement("input");
+        input.name = name;
+        input.type = type;
+        input.required = true;
+        input.autocomplete = "off";
+        if (name === "graph_api_version") input.value = "v27.0";
+        field.append(input);
+        credentialForm.append(field);
+      });
+      credentialForm.append(publishingElement(
+        "small",
+        "provider-callback",
+        `Registra este callback en el portal de desarrolladores: ${provider.callback_url}`
+      ));
+    }
+    const actions = publishingElement("div", "provider-actions");
+    const save = publishingElement("button", "secondary-button", provider.configured ? "Guardar credenciales" : "Guardar aplicación");
+    save.type = "submit";
+    actions.append(save);
+    if (provider.configured && !provider.connected) {
+      const connect = publishingElement("a", "secondary-button", "Autorizar cuenta");
+      connect.href = `/api/publishing/oauth/${encodeURIComponent(provider.platform)}/start`;
+      actions.append(connect);
+    }
+    if (provider.connected) {
+      const disconnect = publishingElement("button", "secondary-button", "Desconectar");
+      disconnect.type = "button";
+      disconnect.dataset.disconnect = provider.platform;
+      actions.append(disconnect);
+    }
+    credentialForm.append(actions);
+    card.append(credentialForm);
+
+    if (provider.platform === "tiktok" && !provider.connected) {
+      card.append(publishingElement(
+        "small",
+        "provider-guidance",
+        "TikTok puede limitar a privado las publicaciones de aplicaciones que aún no han pasado su auditoría."
+      ));
+    } else if (provider.platform === "instagram" && !provider.connected) {
+      card.append(publishingElement(
+        "small",
+        "provider-guidance",
+        "Se requiere una cuenta profesional de Instagram vinculada a una página de Facebook."
+      ));
+    }
+    container.append(card);
+  });
+
+  container.querySelectorAll(".provider-config-form").forEach(form => {
+    form.addEventListener("submit", saveProviderCredentials);
+  });
+  container.querySelectorAll("[data-disconnect]").forEach(button => {
+    button.addEventListener("click", disconnectProvider);
+  });
+}
+
+function renderPublishingDestinations(providers) {
+  const container = document.getElementById("publishingDestinations");
+  container.replaceChildren();
+  providers.forEach(provider => {
+    const row = publishingElement("div", "publishing-destination");
+    const label = publishingElement("label", "publishing-destination-check");
+    const checkbox = document.createElement("input");
+    checkbox.type = "checkbox";
+    checkbox.value = provider.platform;
+    checkbox.dataset.publishPlatform = provider.platform;
+    checkbox.disabled = !provider.connected;
+    label.append(checkbox, publishingElement("span", "", provider.label));
+    const privacyLabel = publishingElement("label", "publishing-privacy", "Privacidad");
+    const privacy = document.createElement("select");
+    privacy.dataset.publishPrivacy = provider.platform;
+    privacy.disabled = !provider.connected;
+    const options = provider.account?.privacy_options || [];
+    options.forEach(value => {
+      const option = document.createElement("option");
+      option.value = value;
+      option.textContent = {
+        private: "Privado",
+        unlisted: "Oculto",
+        public: "Público",
+        SELF_ONLY: "Solo yo",
+        MUTUAL_FOLLOW_FRIENDS: "Amigos",
+        FOLLOWER_OF_CREATOR: "Seguidores",
+        PUBLIC_TO_EVERYONE: "Público",
+        PUBLIC: "Público · cuenta profesional",
+      }[value] || value;
+      privacy.append(option);
+    });
+    if (provider.platform === "tiktok" && options.includes("SELF_ONLY")) {
+      privacy.value = "SELF_ONLY";
+    } else if (options.includes("private")) {
+      privacy.value = "private";
+    }
+    privacyLabel.append(privacy);
+    row.append(label, privacyLabel);
+    container.append(row);
+  });
+  container.querySelectorAll("[data-publish-platform]").forEach(input => {
+    input.addEventListener("change", updatePublishButton);
+  });
+  container.querySelectorAll("[data-publish-privacy]").forEach(input => {
+    input.addEventListener("change", updatePublishButton);
+  });
+  updatePublishButton();
+}
+
+function renderPublishingJobs(jobs) {
+  const container = document.getElementById("publishingJobs");
+  container.replaceChildren();
+  if (!jobs.length) {
+    container.append(
+      publishingElement("div", "empty-state", "")
+    );
+    const empty = container.firstElementChild;
+    empty.append(
+      publishingElement("span", "", "◇"),
+      publishingElement("p", "", "Aún no hay publicaciones iniciadas.")
+    );
+    return;
+  }
+  jobs.forEach(job => {
+    const row = publishingElement("article", "publishing-job");
+    const status = publishingElement(
+      "span",
+      `job-state ${job.status === "published" ? "done" : job.status === "failed" || job.status === "interrupted" ? "error" : "running"}`,
+      publishingStatusLabels[job.status] || job.status
+    );
+    const main = publishingElement("div", "publishing-job-main");
+    main.append(
+      publishingElement("strong", "", `${job.platform_label} · ${job.title}`),
+      publishingElement("small", "", `${job.project} / ${job.clip_file} · ${formatDate(job.created_at.slice(0, 10))}`)
+    );
+    if (job.error) main.append(publishingElement("small", "publishing-job-error", job.error));
+    if (job.remote_id) main.append(publishingElement("small", "", `ID de publicación: ${job.remote_id}`));
+    row.append(status, main);
+    container.append(row);
+  });
+}
+
+async function loadPublishing() {
+  try {
+    const response = await fetch("/api/publishing");
+    const data = await response.json();
+    if (!response.ok) throw new Error(responseError(data, "No se pudo cargar el Centro de publicación"));
+    state.publishingClips = data.clips;
+    state.publishingProviders = data.providers;
+    renderPublishingProviders(data.providers);
+    renderPublishingDestinations(data.providers);
+    renderPublishingJobs(data.jobs);
+
+    const select = document.getElementById("publishingClip");
+    const selectedKey = select.value;
+    select.replaceChildren();
+    const placeholder = document.createElement("option");
+    placeholder.value = "";
+    placeholder.textContent = data.clips.length ? "Selecciona un clip…" : "Primero genera un clip";
+    placeholder.disabled = true;
+    placeholder.selected = true;
+    select.append(placeholder);
+    data.clips.forEach(clip => {
+      const option = document.createElement("option");
+      option.value = performanceClipKey(clip.project, clip.clip_file, clip.clip_id);
+      option.textContent = `${clip.title} · ${clip.duration_seconds == null ? "duración n/d" : `${formatMetric(clip.duration_seconds)} s`}`;
+      select.append(option);
+      if (option.value === selectedKey) option.selected = true;
+    });
+    if (selectedKey && data.clips.some(clip => performanceClipKey(clip.project, clip.clip_file, clip.clip_id) === selectedKey)) {
+      select.value = selectedKey;
+    }
+    select.onchange = prefillPublishingMetadata;
+    document.getElementById("publishingConsent").onchange = updatePublishButton;
+    document.getElementById("publishingForm").onsubmit = submitApprovedPublication;
+    document.getElementById("publishingTitle").oninput = updatePublishButton;
+    prefillPublishingMetadata();
+    updatePublishButton();
+  } catch (error) {
+    toast(`No se pudo cargar Publicación: ${error.message}`);
+  }
+}
+
+async function loadPublishingJobs() {
+  try {
+    const response = await fetch("/api/publishing/jobs");
+    const jobs = await response.json();
+    if (!response.ok) throw new Error(responseError(jobs, "No se pudo actualizar el historial"));
+    renderPublishingJobs(jobs);
+  } catch (error) {
+    console.error("No se pudo actualizar el historial de publicaciones:", error);
+  }
+}
+
+function prefillPublishingMetadata() {
+  const key = document.getElementById("publishingClip").value;
+  if (key === state.publishingSelectedKey) {
+    updatePublishButton();
+    return;
+  }
+  state.publishingSelectedKey = key;
+  const clip = state.publishingClips.find(item =>
+    performanceClipKey(item.project, item.clip_file, item.clip_id) === key
+  );
+  if (!clip) {
+    document.getElementById("publishingTitle").value = "";
+    document.getElementById("publishingCaption").value = "";
+    updatePublishButton();
+    return;
+  }
+  const title = document.getElementById("publishingTitle");
+  const caption = document.getElementById("publishingCaption");
+  title.value = String(clip.title || "").slice(0, 100);
+  caption.value = String(clip.description || "").slice(0, 2200);
+  if (Array.isArray(clip.hashtags) && clip.hashtags.length) {
+    caption.value = `${caption.value}\n${clip.hashtags.join(" ")}`.trim().slice(0, 2200);
+  }
+  updatePublishButton();
+}
+
+async function saveProviderCredentials(event) {
+  event.preventDefault();
+  const form = event.currentTarget;
+  const platform = form.dataset.platform;
+  const button = form.querySelector('button[type="submit"]');
+  const payload = Object.fromEntries(new FormData(form).entries());
+  button.disabled = true;
+  button.textContent = "Protegiendo credenciales…";
+  try {
+    const response = await fetch(`/api/publishing/config/${encodeURIComponent(platform)}`, {
+      method: "PUT",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(payload),
+    });
+    const data = await response.json();
+    if (!response.ok) throw new Error(responseError(data, "No se pudieron guardar las credenciales"));
+    toast("Credenciales protegidas localmente con Windows DPAPI");
+    await loadPublishing();
+  } catch (error) {
+    toast(error.message);
+    button.disabled = false;
+    button.textContent = "Guardar credenciales";
+  }
+}
+
+async function disconnectProvider(event) {
+  const button = event.currentTarget;
+  const platform = button.dataset.disconnect;
+  if (!window.confirm(`¿Desconectar ${platform}? Se borrará de este equipo el token guardado; no se revocará desde la plataforma.`)) return;
+  button.disabled = true;
+  try {
+    const response = await fetch(`/api/publishing/accounts/${encodeURIComponent(platform)}`, { method: "DELETE" });
+    const data = await response.json();
+    if (!response.ok) throw new Error(responseError(data, "No se pudo desconectar la cuenta"));
+    toast("Token eliminado de este equipo");
+    await loadPublishing();
+  } catch (error) {
+    toast(error.message);
+    button.disabled = false;
+  }
+}
+
+function updatePublishButton() {
+  const selectedPlatforms = [...document.querySelectorAll("[data-publish-platform]:checked")];
+  const hasPrivacy = selectedPlatforms.every(input => {
+    const privacy = document.querySelector(`[data-publish-privacy="${input.value}"]`);
+    return privacy && privacy.value;
+  });
+  document.getElementById("publishButton").disabled = !(
+    document.getElementById("publishingClip").value
+    && document.getElementById("publishingTitle").value.trim()
+    && selectedPlatforms.length
+    && hasPrivacy
+    && document.getElementById("publishingConsent").checked
+  );
+}
+
+async function submitApprovedPublication(event) {
+  event.preventDefault();
+  const select = document.getElementById("publishingClip");
+  const selected = state.publishingClips.find(clip =>
+    performanceClipKey(clip.project, clip.clip_file, clip.clip_id) === select.value
+  );
+  const platforms = [...document.querySelectorAll("[data-publish-platform]:checked")].map(input => input.value);
+  if (!selected || !platforms.length || !document.getElementById("publishingConsent").checked) return;
+  const names = platforms.map(platform =>
+    state.publishingProviders.find(provider => provider.platform === platform)?.label || platform
+  );
+  const privacy = Object.fromEntries(platforms.map(platform => [
+    platform,
+    document.querySelector(`[data-publish-privacy="${platform}"]`).value,
+  ]));
+  if (!window.confirm(
+    `Vas a subir "${selected.title}" a ${names.join(", ")}.\n\n` +
+    "Al continuar, el vídeo y el texto se enviarán a esas plataformas. ¿Confirmas la publicación?"
+  )) return;
+
+  const button = document.getElementById("publishButton");
+  button.disabled = true;
+  button.querySelector("span").textContent = "Enviando a la cola…";
+  try {
+    const response = await fetch("/api/publishing/publish", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        request_id: crypto.randomUUID(),
+        project: selected.project,
+        clip_file: selected.clip_file,
+        clip_id: selected.clip_id,
+        platforms,
+        title: document.getElementById("publishingTitle").value.trim(),
+        caption: document.getElementById("publishingCaption").value.trim(),
+        privacy,
+        confirmed: true,
+      }),
+    });
+    const data = await response.json();
+    if (!response.ok) throw new Error(responseError(data, "No se pudo iniciar la publicación"));
+    toast(`Publicación confirmada · ${data.jobs.length} destino${data.jobs.length === 1 ? "" : "s"}`);
+    document.getElementById("publishingConsent").checked = false;
+    await loadPublishing();
+  } catch (error) {
+    toast(error.message);
+  } finally {
+    button.querySelector("span").textContent = "Revisar y publicar";
+    updatePublishButton();
+  }
+}
+
 function prefillPerformanceEntry() {
   const selected = document.getElementById("performanceClip").selectedOptions[0];
   if (!selected?.dataset.project) return;
@@ -402,7 +821,10 @@ document.querySelectorAll(".nav-item").forEach(button => button.addEventListener
   document.getElementById("pageTitle").textContent = title;
   if (viewId === "libraryView") loadLibrary();
   if (viewId === "jobsView") loadJobs();
-  if (viewId === "performanceView") loadPerformance();
+  if (viewId === "performanceView") {
+    loadPerformance();
+    loadPublishing();
+  }
 }));
 
 const performanceForm = document.getElementById("performanceForm");
@@ -490,6 +912,7 @@ document.getElementById("refreshButton").addEventListener("click", () => {
   loadJobs();
   loadLibrary();
   loadPerformance();
+  loadPublishing();
   toast("Información actualizada");
 });
 
@@ -498,3 +921,17 @@ loadJobs();
 loadLibrary();
 setInterval(loadStatus, 10000);
 setInterval(loadJobs, 3000);
+setInterval(() => {
+  if (document.getElementById("performanceView").classList.contains("active")) loadPublishingJobs();
+}, 5000);
+
+const publishingQuery = new URLSearchParams(window.location.search);
+if (publishingQuery.has("publishing_connected")) {
+  toast(`Cuenta conectada · ${publishingQuery.get("publishing_connected")}`);
+  window.history.replaceState({}, "", window.location.pathname);
+  loadPublishing();
+} else if (publishingQuery.has("publishing_error")) {
+  toast(`No se pudo completar la conexión con ${publishingQuery.get("publishing_error")}. Revisa la configuración y permisos.`);
+  window.history.replaceState({}, "", window.location.pathname);
+  loadPublishing();
+}

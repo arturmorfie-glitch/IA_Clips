@@ -6,7 +6,7 @@
   <meta name="theme-color" content="#080a10">
   <meta name="description" content="ViralClip Studio convierte tus vídeos en clips verticales listos para publicar.">
   <title>ViralClip Studio</title>
-  <link rel="stylesheet" href="/static/styles.css?v=viralloop-1">
+  <link rel="stylesheet" href="/static/styles.css?v=publishing-center-2">
 </head>
 <body>
   <aside class="sidebar" aria-label="Navegación principal">
@@ -179,6 +179,64 @@
         </article>
       </div>
 
+      <section class="performance-panel publishing-center" aria-label="Centro de publicación">
+        <div class="performance-panel-heading publishing-heading">
+          <div>
+            <p class="eyebrow">PUBLICACIÓN / BAJO TU CONTROL</p>
+            <h3>Del clip aprobado a tus plataformas</h3>
+            <p class="section-description">Conecta tus cuentas, revisa el contenido y confirma antes de subir. ViralClip no publica automáticamente.</p>
+          </div>
+          <span class="privacy-badge"><span aria-hidden="true">◈</span> AUTORIZACIÓN EXPLÍCITA</span>
+        </div>
+
+        <div class="publishing-providers" id="publishingProviders" aria-live="polite">
+          <div class="empty-state"><span>◈</span><p>Cargando conexiones seguras…</p></div>
+        </div>
+
+        <div class="publishing-disclosure">
+          <strong>Antes de publicar</strong>
+          <p>Al confirmar, el archivo seleccionado se enviará a la plataforma indicada. Revisa privacidad, cuenta, título y descripción. Los permisos, límites y aprobaciones dependen de cada plataforma.</p>
+        </div>
+
+        <form class="publishing-form" id="publishingForm">
+          <div class="publishing-form-heading">
+            <div><p class="eyebrow">PREPARA TU PUBLICACIÓN</p><h4>Elige qué clip enviar</h4></div>
+            <span class="activity-badge"><span></span> NADA SE SUBE SIN TU CONFIRMACIÓN</span>
+          </div>
+          <div class="publishing-fields">
+            <label class="performance-field field-wide">Clip de la biblioteca
+              <select id="publishingClip" required></select>
+            </label>
+            <label class="performance-field field-wide">Título
+              <input id="publishingTitle" type="text" maxlength="100" required>
+            </label>
+            <label class="performance-field field-wide">Descripción o caption
+              <textarea id="publishingCaption" rows="3" maxlength="2200" placeholder="Puedes adaptar el texto antes de publicar"></textarea>
+            </label>
+          </div>
+          <div class="publishing-destinations">
+            <p class="eyebrow">DESTINOS Y PRIVACIDAD</p>
+            <div id="publishingDestinations" class="publishing-destination-list"></div>
+          </div>
+          <label class="publishing-confirm">
+            <input id="publishingConsent" type="checkbox" required>
+            <span>Confirmo que revisé el clip y autorizo subirlo a las cuentas y con la privacidad seleccionadas.</span>
+          </label>
+          <button class="generate-button publishing-submit" id="publishButton" type="submit" disabled>
+            <span>Revisar y publicar</span><span class="arrow" aria-hidden="true">↗</span>
+          </button>
+        </form>
+
+        <section class="publishing-history" aria-label="Historial de publicaciones">
+          <div class="performance-panel-heading">
+            <div><p class="eyebrow">ACTIVIDAD DE PLATAFORMAS</p><h4>Publicaciones recientes</h4></div>
+          </div>
+          <div id="publishingJobs" class="publishing-job-list">
+            <div class="empty-state"><span>◇</span><p>Aún no hay publicaciones iniciadas.</p></div>
+          </div>
+        </section>
+      </section>
+
       <div class="performance-grid">
         <section class="performance-panel insights-panel">
           <p class="eyebrow">LECTURA DE RESULTADOS</p>
@@ -266,6 +324,6 @@
   </main>
 
   <div class="toast" id="toast" role="status" aria-live="polite"></div>
-  <script src="/static/app.js?v=viralloop-1"></script>
+  <script src="/static/app.js?v=publishing-center-1"></script>
 </body>
 </html>

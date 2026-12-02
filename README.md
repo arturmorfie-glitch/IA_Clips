@@ -101,11 +101,23 @@ La interfaz permite:
 
 ### ViralLoop: aprendizaje con resultados reales
 
-La sección **Rendimiento** guarda las métricas en `Logs/viralclip.db`; no conecta ni publica en tus cuentas. Registra el último total acumulado de cada clip por plataforma. Si vuelves a guardar la misma combinación de clip y plataforma, sus valores se actualizan, evitando sumar snapshots repetidos.
+La sección **Rendimiento** guarda las métricas en `Logs/viralclip.db`. Registra el último total acumulado de cada clip por plataforma. Si vuelves a guardar la misma combinación de clip y plataforma, sus valores se actualizan, evitando sumar snapshots repetidos.
 
 La plantilla CSV descarga una fila identificada para cada clip disponible. Conserva las columnas `project`, `clip_file` y `clip_id`, indica la plataforma (`tiktok`, `instagram_reels`, `youtube_shorts` u `other`) y la fecha como `YYYY-MM-DD`; completa reproducciones e interacciones, y agrega `average_watch_seconds` cuando la plataforma lo proporcione. La retención se calcula comparando ese promedio con la duración del clip. Las comparaciones requieren al menos seis clips con señales y retención; son patrones descriptivos, no garantías ni pruebas de causalidad.
 
 Cuando una señal muestra una diferencia de retención de al menos cinco puntos, con tres o más clips y 300 reproducciones por grupo, ViralLoop la usa para ajustar suavemente el orden de los candidatos futuros. El ajuste total se limita a ±3 puntos y solo afecta candidatos que ya superaron los filtros existentes de contexto, duración y calidad; no agrega clips ni relaja esos filtros. Al volver a procesar un proyecto, sus métricas anteriores se excluyen del aprendizaje de ese mismo proyecto.
+
+### Centro de publicación
+
+El panel **Rendimiento → Centro de publicación** permite conectar cuentas mediante OAuth, elegir un clip, revisar su título y descripción, seleccionar destinos y privacidad y autorizar cada subida explícitamente. No hay publicación automática ni programación. La cola conserva el estado local y evita iniciar dos subidas simultáneas del mismo clip al mismo destino. Si se interrumpe una subida, revisa la cuenta en la plataforma antes de volver a intentarlo para no duplicar una publicación que la plataforma quizá ya recibió.
+
+Antes de conectar una cuenta, crea una aplicación en el portal de desarrolladores de cada plataforma y guarda sus credenciales en el panel. Registra como callback OAuth la URL exacta mostrada allí (`http://127.0.0.1:8000/api/publishing/oauth/<plataforma>/callback`). No compartas los secretos de desarrollador ni tokens. ViralClip los protege localmente con Windows DPAPI y no los devuelve a la interfaz.
+
+- **YouTube Shorts:** configura un cliente OAuth de Google con el permiso `youtube.upload`. ViralClip sube el MP4 con la privacidad que selecciones; YouTube determina si corresponde clasificarlo como Short.
+- **Instagram Reels:** se requiere una cuenta profesional vinculada a una página de Facebook y permisos de publicación aprobados por Meta. La API puede exigir revisión de la aplicación para cuentas que no sean de prueba/desarrollo.
+- **TikTok:** registra la plataforma **Desktop** en Login Kit y el callback local exacto. Añade Content Posting API y solicita `video.publish`. ViralClip usa el PKCE con SHA-256 hexadecimal requerido por Login Kit Desktop. La aplicación debe cumplir las directrices de publicación y pasar la auditoría de TikTok para quitar las restricciones de visibilidad del cliente no auditado; ViralClip muestra las opciones de privacidad autorizadas por la cuenta.
+
+Las plataformas pueden revisar o rechazar aplicaciones y limitar permisos, formatos, cuotas o visibilidad. El botón de autorización solo funciona cuando la aplicación de desarrollador está configurada y aprobada para el flujo correspondiente. Al confirmar una publicación, el clip y sus metadatos salen de este equipo y se envían a la plataforma seleccionada.
 
 ## Requisitos
 

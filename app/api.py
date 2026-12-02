@@ -7,8 +7,10 @@ import re
 import shutil
 import sqlite3
 import threading
+import time
 import traceback
 import uuid
+from contextlib import contextmanager
 from datetime import date, datetime
 from pathlib import Path, PurePosixPath
 from typing import Literal
@@ -18,7 +20,7 @@ import requests
 import torch
 from fastapi import FastAPI, File, Form, HTTPException, UploadFile
 from fastapi.staticfiles import StaticFiles
-from fastapi.responses import FileResponse, Response
+from fastapi.responses import FileResponse, RedirectResponse, Response
 from pydantic import BaseModel, Field, ValidationError
 
 from config import DIRS, TOP_N
@@ -43,6 +45,18 @@ from hardware import (
     whisper_gpu_status_is_safe,
 )
 from pipeline import process
+from publishing import (
+    GRAPH_API_VERSION,
+    PROVIDERS,
+    PublishingError,
+    authorization_url,
+    callback_url,
+    exchange_code,
+    make_oauth_state,
+    protect_json,
+    unprotect_json,
+    upload_video,
+)
 
 ROOT = DIRS["Exports"].parent
 DB = ROOT / "Logs" / "viralclip.db"
@@ -52,16 +66,27 @@ app = FastAPI(title="ViralClip Studio", version="2.0")
 queue: list[tuple[str, str]] = []
 queue_lock = threading.Lock()
 worker_running = False
+publishing_queue: list[str] = []
+publishing_queue_lock = threading.Lock()
+publishing_worker_running = False
 
 
 def now():
     return datetime.now().isoformat(timespec="seconds")
 
 
+@contextmanager
 def db():
     conn = sqlite3.connect(DB, timeout=30)
     conn.row_factory = sqlite3.Row
-    return conn
+    try:
+        yield conn
+        conn.commit()
+    except Exception:
+        conn.rollback()
+        raise
+    finally:
+        conn.close()
 
 
 def init_db():
@@ -94,12 +119,61 @@ def init_db():
             updated_at TEXT NOT NULL,
             PRIMARY KEY (project, clip_file, clip_id, platform)
         )""")
+        conn.execute("""CREATE TABLE IF NOT EXISTS publishing_config (
+            platform TEXT PRIMARY KEY,
+            credentials BLOB NOT NULL,
+            updated_at TEXT NOT NULL
+        )""")
+        conn.execute("""CREATE TABLE IF NOT EXISTS publishing_accounts (
+            platform TEXT PRIMARY KEY,
+            account_id TEXT NOT NULL,
+            username TEXT NOT NULL,
+            privacy_options TEXT NOT NULL,
+            credentials BLOB NOT NULL,
+            connected_at TEXT NOT NULL,
+            expires_at INTEGER NOT NULL DEFAULT 0
+        )""")
+        conn.execute("""CREATE TABLE IF NOT EXISTS publishing_oauth_states (
+            state TEXT PRIMARY KEY,
+            platform TEXT NOT NULL,
+            verifier BLOB NOT NULL,
+            created_at INTEGER NOT NULL
+        )""")
+        conn.execute("""CREATE TABLE IF NOT EXISTS publishing_jobs (
+            id TEXT PRIMARY KEY,
+            request_id TEXT NOT NULL,
+            platform TEXT NOT NULL,
+            project TEXT NOT NULL,
+            clip_file TEXT NOT NULL,
+            clip_id TEXT NOT NULL,
+            title TEXT NOT NULL,
+            caption TEXT NOT NULL,
+            privacy TEXT NOT NULL,
+            status TEXT NOT NULL,
+            remote_id TEXT,
+            error TEXT,
+            created_at TEXT NOT NULL,
+            updated_at TEXT NOT NULL,
+            UNIQUE(request_id, platform)
+        )""")
+        conn.execute(
+            "CREATE INDEX IF NOT EXISTS idx_publishing_jobs_created "
+            "ON publishing_jobs(created_at DESC)"
+        )
         conn.execute("""UPDATE jobs
                         SET status='error',
                             progress='Proceso interrumpido por reinicio del servidor',
                             error='El servidor se reinicio antes de terminar este trabajo.',
                             updated_at=?
                         WHERE status IN ('running','queued')""", (now(),))
+        conn.execute(
+            """UPDATE publishing_jobs
+               SET status='interrupted',
+                   error='ViralClip se cerró durante la publicación. Verifica la plataforma antes de volver a publicar.',
+                   updated_at=?
+               WHERE status IN ('queued','uploading')""",
+            (now(),),
+        )
 
 
 init_db()
@@ -560,6 +634,449 @@ def get_performance():
         "records": records[:100],
         "platforms": PERFORMANCE_PLATFORMS,
     }
+
+
+PUBLISHING_LABELS = {
+    "youtube": "YouTube Shorts",
+    "instagram": "Instagram Reels",
+    "tiktok": "TikTok",
+}
+
+
+class PublishingConfigRequest(BaseModel):
+    client_id: str | None = Field(default=None, max_length=512)
+    client_key: str | None = Field(default=None, max_length=512)
+    app_id: str | None = Field(default=None, max_length=512)
+    client_secret: str | None = Field(default=None, max_length=2048)
+    app_secret: str | None = Field(default=None, max_length=2048)
+    graph_api_version: str = Field(default=GRAPH_API_VERSION, pattern=r"^v\d+\.\d+$")
+
+
+class PublishRequest(BaseModel):
+    request_id: str = Field(min_length=36, max_length=36)
+    project: str = Field(min_length=1, max_length=255)
+    clip_file: str = Field(min_length=1, max_length=512)
+    clip_id: str = Field(min_length=1, max_length=128)
+    platforms: list[Literal["youtube", "instagram", "tiktok"]] = Field(min_length=1, max_length=3)
+    title: str = Field(min_length=1, max_length=100)
+    caption: str = Field(default="", max_length=2200)
+    privacy: dict[str, str] = Field(default_factory=dict)
+    confirmed: Literal[True]
+
+
+def publishing_credentials(platform):
+    with db() as conn:
+        row = conn.execute(
+            "SELECT credentials FROM publishing_config WHERE platform=?",
+            (platform,),
+        ).fetchone()
+    return unprotect_json(row["credentials"]) if row else None
+
+
+def publishing_account(platform):
+    with db() as conn:
+        return conn.execute(
+            "SELECT * FROM publishing_accounts WHERE platform=?",
+            (platform,),
+        ).fetchone()
+
+
+def publishing_job_dict(row):
+    item = dict(row)
+    item["platform_label"] = PUBLISHING_LABELS[item["platform"]]
+    return item
+
+
+@app.get("/api/publishing")
+def get_publishing():
+    with db() as conn:
+        accounts = {
+            row["platform"]: {
+                "platform": row["platform"],
+                "username": row["username"],
+                "account_id": row["account_id"],
+                "privacy_options": json.loads(row["privacy_options"]),
+                "connected_at": row["connected_at"],
+            }
+            for row in conn.execute(
+                "SELECT platform, username, account_id, privacy_options, connected_at "
+                "FROM publishing_accounts"
+            ).fetchall()
+        }
+        configured = {
+            row["platform"] for row in conn.execute(
+                "SELECT platform FROM publishing_config"
+            ).fetchall()
+        }
+        jobs = conn.execute(
+            "SELECT * FROM publishing_jobs ORDER BY created_at DESC LIMIT 50"
+        ).fetchall()
+    providers = []
+    for platform in PROVIDERS:
+        account = accounts.get(platform)
+        providers.append({
+            "platform": platform,
+            "label": PUBLISHING_LABELS[platform],
+            "configured": platform in configured,
+            "connected": account is not None,
+            "account": account,
+            "callback_url": callback_url(platform),
+        })
+    return {
+        "providers": providers,
+        "clips": available_performance_clips(),
+        "jobs": [publishing_job_dict(row) for row in jobs],
+    }
+
+
+@app.get("/api/publishing/jobs")
+def get_publishing_jobs():
+    with db() as conn:
+        jobs = conn.execute(
+            "SELECT * FROM publishing_jobs ORDER BY created_at DESC LIMIT 50"
+        ).fetchall()
+    return [publishing_job_dict(row) for row in jobs]
+
+
+@app.delete("/api/publishing/accounts/{platform}")
+def disconnect_publishing_account(platform: str):
+    if platform not in PROVIDERS:
+        raise HTTPException(404, "Plataforma no admitida")
+    with db() as conn:
+        conn.execute("DELETE FROM publishing_accounts WHERE platform=?", (platform,))
+    return {"disconnected": True}
+
+
+@app.put("/api/publishing/config/{platform}")
+def save_publishing_config(platform: str, body: PublishingConfigRequest):
+    if platform not in PROVIDERS:
+        raise HTTPException(404, "Plataforma no admitida")
+    values = body.model_dump()
+    if platform == "youtube":
+        credentials = {
+            "client_id": values["client_id"],
+            "client_secret": values["client_secret"],
+        }
+    elif platform == "tiktok":
+        credentials = {
+            "client_key": values["client_key"],
+            "client_secret": values["client_secret"],
+        }
+    else:
+        credentials = {
+            "app_id": values["app_id"],
+            "app_secret": values["app_secret"],
+            "graph_api_version": values["graph_api_version"],
+        }
+    if any(not isinstance(value, str) or not value.strip() for value in credentials.values()):
+        raise HTTPException(400, "Completa todas las credenciales de desarrollador requeridas.")
+    if platform == "instagram" and not re.fullmatch(r"v\d+\.\d+", credentials["graph_api_version"]):
+        raise HTTPException(400, "La versión Graph API debe tener el formato v27.0.")
+
+    encrypted = protect_json({key: value.strip() for key, value in credentials.items()})
+    with db() as conn:
+        conn.execute(
+            """INSERT INTO publishing_config(platform, credentials, updated_at)
+               VALUES (?, ?, ?)
+               ON CONFLICT(platform) DO UPDATE SET
+                 credentials=excluded.credentials, updated_at=excluded.updated_at""",
+            (platform, encrypted, now()),
+        )
+    return {"saved": True, "platform": platform}
+
+
+@app.delete("/api/publishing/config/{platform}")
+def delete_publishing_config(platform: str):
+    if platform not in PROVIDERS:
+        raise HTTPException(404, "Plataforma no admitida")
+    with db() as conn:
+        conn.execute("DELETE FROM publishing_config WHERE platform=?", (platform,))
+        conn.execute("DELETE FROM publishing_accounts WHERE platform=?", (platform,))
+        conn.execute("DELETE FROM publishing_oauth_states WHERE platform=?", (platform,))
+    return {"deleted": True}
+
+
+@app.get("/api/publishing/oauth/{platform}/start")
+def start_publishing_oauth(platform: str):
+    if platform not in PROVIDERS:
+        raise HTTPException(404, "Plataforma no admitida")
+    try:
+        credentials = publishing_credentials(platform)
+    except PublishingError as exc:
+        raise HTTPException(500, str(exc)) from exc
+    if credentials is None:
+        raise HTTPException(409, "Primero guarda las credenciales de desarrollador de esta plataforma.")
+    state, verifier, challenge = make_oauth_state(platform)
+    with db() as conn:
+        conn.execute(
+            "DELETE FROM publishing_oauth_states WHERE created_at < ?",
+            (int(time.time()) - 600,),
+        )
+        conn.execute(
+            "INSERT INTO publishing_oauth_states(state, platform, verifier, created_at) VALUES (?, ?, ?, ?)",
+            (state, platform, protect_json({"verifier": verifier}), int(time.time())),
+        )
+    try:
+        target = authorization_url(platform, credentials, state, challenge)
+    except PublishingError as exc:
+        raise HTTPException(400, str(exc)) from exc
+    return RedirectResponse(target, status_code=302)
+
+
+@app.get("/api/publishing/oauth/{platform}/callback")
+def complete_publishing_oauth(
+    platform: str,
+    state: str,
+    code: str | None = None,
+    error: str | None = None,
+):
+    if platform not in PROVIDERS:
+        raise HTTPException(404, "Plataforma no admitida")
+    if error:
+        return RedirectResponse(f"/?publishing_error={quote(platform)}", status_code=303)
+    if not code:
+        raise HTTPException(400, "La plataforma no devolvió un código de autorización.")
+    with db() as conn:
+        row = conn.execute(
+            "SELECT verifier, created_at FROM publishing_oauth_states WHERE state=? AND platform=?",
+            (state, platform),
+        ).fetchone()
+        if row is None or int(time.time()) - row["created_at"] > 600:
+            conn.execute("DELETE FROM publishing_oauth_states WHERE state=?", (state,))
+            raise HTTPException(400, "La autorización expiró o no coincide. Vuelve a conectar la cuenta.")
+        conn.execute("DELETE FROM publishing_oauth_states WHERE state=?", (state,))
+    try:
+        verifier = unprotect_json(row["verifier"])["verifier"]
+        credentials = publishing_credentials(platform)
+        if credentials is None:
+            raise PublishingError("Las credenciales de desarrollador ya no están configuradas.")
+        account = exchange_code(platform, credentials, code, verifier)
+        account_id = account.get("account_id")
+        access_token = account.get("access_token")
+        username = account.get("username")
+        if not account_id or not access_token or not username:
+            raise PublishingError("La plataforma no devolvió una cuenta conectable.")
+        with db() as conn:
+            conn.execute(
+                """INSERT INTO publishing_accounts
+                   (platform, account_id, username, privacy_options, credentials, connected_at, expires_at)
+                   VALUES (?, ?, ?, ?, ?, ?, ?)
+                   ON CONFLICT(platform) DO UPDATE SET
+                     account_id=excluded.account_id, username=excluded.username,
+                     privacy_options=excluded.privacy_options, credentials=excluded.credentials,
+                     connected_at=excluded.connected_at, expires_at=excluded.expires_at""",
+                (
+                    platform,
+                    account_id,
+                    username,
+                    json.dumps(account.get("privacy_options", [])),
+                    protect_json(account),
+                    now(),
+                    int(account.get("expires_at", 0)),
+                ),
+            )
+    except requests.RequestException:
+        print(f"Error de conexión durante la autorización de {platform}.")
+        return RedirectResponse(
+            f"/?publishing_error={quote(platform)}",
+            status_code=303,
+        )
+    except (PublishingError, KeyError, ValueError) as exc:
+        print(f"Error al conectar {platform}: {exc}")
+        return RedirectResponse(
+            f"/?publishing_error={quote(platform)}",
+            status_code=303,
+        )
+    return RedirectResponse(
+        f"/?publishing_connected={quote(platform)}",
+        status_code=303,
+    )
+
+
+def publishing_worker():
+    global publishing_worker_running
+    while True:
+        with publishing_queue_lock:
+            if not publishing_queue:
+                publishing_worker_running = False
+                return
+            job_id = publishing_queue.pop(0)
+            publishing_worker_running = True
+        try:
+            with db() as conn:
+                row = conn.execute(
+                    "SELECT * FROM publishing_jobs WHERE id=?",
+                    (job_id,),
+                ).fetchone()
+                account_row = conn.execute(
+                    "SELECT credentials FROM publishing_accounts WHERE platform=?",
+                    (row["platform"],),
+                ).fetchone() if row else None
+            if row is None or account_row is None:
+                raise PublishingError("La cuenta ya no está conectada.")
+            clip = current_performance_clip(row["project"], row["clip_file"], row["clip_id"])
+            _, _, clip_path = performance_clip_path(row["project"], row["clip_file"])
+            credentials = publishing_credentials(row["platform"])
+            if credentials is None:
+                raise PublishingError("Las credenciales de desarrollador ya no están configuradas.")
+            token = unprotect_json(account_row["credentials"])
+            start, end = clip.get("start"), clip.get("end")
+            duration = (
+                end - start
+                if type(start) in (int, float) and type(end) in (int, float)
+                and math.isfinite(start) and math.isfinite(end)
+                else None
+            )
+            maximum_duration = token.get("max_video_post_duration_sec")
+            if (
+                row["platform"] == "tiktok"
+                and type(maximum_duration) in (int, float)
+                and type(duration) in (int, float)
+                and duration > maximum_duration
+            ):
+                raise PublishingError(
+                    f"El clip dura {duration:.1f} s y esta cuenta admite hasta {maximum_duration} s."
+                )
+            if row["platform"] == "instagram" and clip_path.stat().st_size > 300 * 1024 * 1024:
+                raise PublishingError("Instagram Reels no acepta este archivo: supera el límite de 300 MB.")
+            save_publishing_job(job_id, status="uploading", error=None)
+            remote_id, refreshed_token = upload_video(
+                row["platform"],
+                credentials,
+                token,
+                clip_path,
+                row["title"],
+                row["caption"],
+                row["privacy"],
+            )
+            with db() as conn:
+                conn.execute(
+                    """UPDATE publishing_accounts SET credentials=?, expires_at=?
+                       WHERE platform=?""",
+                    (
+                        protect_json(refreshed_token),
+                        int(refreshed_token.get("expires_at", 0)),
+                        row["platform"],
+                    ),
+                )
+            save_publishing_job(job_id, status="published", remote_id=remote_id, error=None)
+        except Exception as exc:
+            detail = (
+                "Error de conexión con la plataforma. Verifica la cuenta antes de reintentar."
+                if isinstance(exc, requests.RequestException)
+                else str(exc).strip() or exc.__class__.__name__
+            )
+            print(f"Falló publicación {job_id}: {detail}")
+            save_publishing_job(job_id, status="failed", error=detail[:1000])
+
+
+def save_publishing_job(job_id, **changes):
+    changes["updated_at"] = now()
+    columns = ", ".join(f"{key}=?" for key in changes)
+    with db() as conn:
+        conn.execute(
+            f"UPDATE publishing_jobs SET {columns} WHERE id=?",
+            [*changes.values(), job_id],
+        )
+
+
+@app.post("/api/publishing/publish")
+def publish_approved_clip(body: PublishRequest):
+    global publishing_worker_running
+    try:
+        uuid.UUID(body.request_id)
+    except ValueError as exc:
+        raise HTTPException(400, "Identificador de publicación inválido.") from exc
+    if len(set(body.platforms)) != len(body.platforms):
+        raise HTTPException(400, "No repitas la misma plataforma en una publicación.")
+    if len(body.caption) > 2200:
+        raise HTTPException(400, "El texto supera el máximo permitido de 2200 caracteres.")
+    try:
+        current_performance_clip(body.project, body.clip_file, body.clip_id)
+    except HTTPException:
+        raise
+
+    accounts = {}
+    for platform in body.platforms:
+        account = publishing_account(platform)
+        if account is None:
+            raise HTTPException(409, f"Conecta primero tu cuenta de {PUBLISHING_LABELS[platform]}.")
+        options = json.loads(account["privacy_options"])
+        privacy = body.privacy.get(platform)
+        if privacy not in options:
+            raise HTTPException(
+                400,
+                f"Elige una opción de privacidad disponible para {PUBLISHING_LABELS[platform]}.",
+            )
+        accounts[platform] = privacy
+
+    with db() as conn:
+        existing = conn.execute(
+            "SELECT * FROM publishing_jobs WHERE request_id=? ORDER BY platform",
+            (body.request_id,),
+        ).fetchall()
+        if existing:
+            expected = set(body.platforms)
+            if (
+                {row["platform"] for row in existing} != expected
+                or any(
+                    row["project"] != body.project
+                    or row["clip_file"] != body.clip_file
+                    or row["clip_id"] != body.clip_id
+                    or row["title"] != body.title
+                    or row["caption"] != body.caption
+                    or row["privacy"] != accounts[row["platform"]]
+                    for row in existing
+                )
+            ):
+                raise HTTPException(409, "Este identificador ya se usó con otra publicación.")
+            return {"jobs": [row["id"] for row in existing], "approved": True}
+
+        for platform in body.platforms:
+            active = conn.execute(
+                """SELECT 1 FROM publishing_jobs
+                   WHERE project=? AND clip_file=? AND clip_id=? AND platform=?
+                     AND status IN ('queued','uploading')
+                   LIMIT 1""",
+                (body.project, body.clip_file, body.clip_id, platform),
+            ).fetchone()
+            if active:
+                raise HTTPException(
+                    409,
+                    f"Ya hay una publicación de este clip en curso para {PUBLISHING_LABELS[platform]}.",
+                )
+
+        created = []
+        for platform in body.platforms:
+            job_id = uuid.uuid4().hex[:16]
+            conn.execute(
+                """INSERT INTO publishing_jobs
+                   (id, request_id, platform, project, clip_file, clip_id, title, caption,
+                    privacy, status, created_at, updated_at)
+                   VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'queued', ?, ?)""",
+                (
+                    job_id,
+                    body.request_id,
+                    platform,
+                    body.project,
+                    PurePosixPath(body.clip_file).as_posix(),
+                    body.clip_id,
+                    body.title.strip(),
+                    body.caption.strip(),
+                    accounts[platform],
+                    now(),
+                    now(),
+                ),
+            )
+            created.append(job_id)
+    with publishing_queue_lock:
+        publishing_queue.extend(created)
+        start_worker = not publishing_worker_running
+        if start_worker:
+            publishing_worker_running = True
+    if start_worker:
+        threading.Thread(target=publishing_worker, daemon=True).start()
+    return {"jobs": created, "approved": True}
 
 
 @app.get("/api/performance/template")
