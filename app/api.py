@@ -16,7 +16,13 @@ from fastapi.responses import FileResponse
 from pydantic import BaseModel, Field
 
 from config import DIRS, TOP_N
-from hardware import GPU_CPU_ONLY, gpu_status, gpu_status_is_safe
+from hardware import (
+    GPU_CPU_ONLY,
+    WHISPER_GPU_ENABLED,
+    gpu_status,
+    gpu_status_is_safe,
+    whisper_gpu_status_is_safe,
+)
 from pipeline import process
 
 ROOT = DIRS["Exports"].parent
@@ -179,7 +185,13 @@ def status():
         "gpu_temperature": gpu["temperature"] if gpu else None,
         "gpu_memory_free": gpu["free_memory"] if gpu else None,
         "gpu_safe": gpu_status_is_safe(gpu),
-        "gpu_mode": "CPU-only" if GPU_CPU_ONLY else "automatico",
+        "whisper_gpu_enabled": WHISPER_GPU_ENABLED,
+        "whisper_gpu_safe": whisper_gpu_status_is_safe(gpu, min_free_memory_mb=4500),
+        "gpu_mode": (
+            "Whisper CUDA / resto CPU"
+            if WHISPER_GPU_ENABLED and GPU_CPU_ONLY
+            else "CPU-only" if GPU_CPU_ONLY else "automatico"
+        ),
         "ollama": ollama,
         "models": models,
         "queue": len(queue),

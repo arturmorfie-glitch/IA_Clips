@@ -10,12 +10,18 @@ En PowerShell o CMD, desde la carpeta del proyecto:
 .\run_ui.bat
 ```
 
-Para abrir ViralClip con doble clic y sin dejar una ventana de terminal, ejecuta una vez `create_desktop_shortcut.ps1`. Se creará **ViralClip Studio** en el Escritorio. El acceso directo inicia el servidor en CPU-only, espera a que responda y abre el navegador; si ya está activo, abre la instancia existente. Los mensajes de inicio quedan en `Logs/viralclip-launcher.log`.
+Para abrir ViralClip con doble clic y sin dejar una ventana de terminal, ejecuta una vez `create_desktop_shortcut.ps1`. Se creará **ViralClip Studio** en el Escritorio. El acceso directo habilita Whisper CUDA de forma protegida, mantiene Ollama y la edición en CPU, espera a que responda el servidor y abre el navegador; si ya está activo, abre la instancia existente. Los mensajes de inicio quedan en `Logs/viralclip-launcher.log`.
 
-El modo predeterminado es CPU-only por los bloqueos de GPU registrados en este equipo. Para ejecutarlo explícitamente:
+El acceso directo prueba CUDA solo para Whisper cuando la temperatura, la VRAM y la utilización están dentro de los límites. Si no pasan las comprobaciones o CUDA falla, Whisper vuelve automáticamente a CPU. Para mantener todo en CPU:
 
 ```powershell
 .\run_ui.bat --cpu-only
+```
+
+Para iniciar solo Whisper en GPU desde una terminal:
+
+```powershell
+.\run_ui.bat --whisper-gpu
 ```
 
 En Git Bash, usa el lanzador Bash (no el `.bat`):
@@ -30,7 +36,13 @@ Para usar CPU-only en Git Bash:
 ./run_ui.sh --cpu-only
 ```
 
-El modo GPU automático es opcional; úsalo solo después de comprobar la estabilidad del controlador:
+También puedes iniciar Whisper en GPU desde Git Bash, conservando Ollama y edición en CPU:
+
+```bash
+./run_ui.sh --whisper-gpu
+```
+
+El modo GPU automático habilita GPU también para Ollama y edición; es más exigente en VRAM y sigue siendo opcional:
 
 ```powershell
 .\run_ui.bat --auto-gpu
@@ -40,13 +52,15 @@ El modo GPU automático es opcional; úsalo solo después de comprobar la estabi
 ./run_ui.sh --auto-gpu
 ```
 
-El modelo de transcripción predeterminado es `large-v3-turbo`, una opción más rápida para este equipo. La primera ejecución puede descargar el modelo. Para priorizar la máxima precisión de transcripción, conserva el modelo anterior:
+El modelo de transcripción predeterminado es `large-v3-turbo`, una opción más rápida para este equipo. En CPU, Whisper usa hasta 12 hilos lógicos disponibles: una prueba repetida con un clip de 33 segundos en este equipo bajó de unos 20 a 13.5 segundos con el mismo texto transcrito. La primera ejecución puede descargar el modelo. Para priorizar la máxima precisión de transcripción, conserva el modelo anterior:
 
 ```bash
 VF_WHISPER_MODEL=large-v3 ./run_ui.sh --cpu-only
 ```
 
 Las transcripciones de hasta 24.000 caracteres generan su resumen global en una petición y luego seleccionan clips por ventanas para conservar contexto y calidad; los vídeos más largos resumen primero por fragmentos. El selector usa la cantidad elegida como objetivo y, si hacen falta más opciones, permite candidatos de reserva con puntuación menor, sin relajar los requisitos de duración ni de contexto autónomo. Si no hay suficiente voz reconocible para alcanzar el objetivo, el historial lo indica en vez de fabricar clips.
+
+Los resultados del análisis se almacenan en una caché local identificada por la transcripción, el modelo, las opciones y los criterios de selección. Al regenerar un vídeo sin cambiar esos datos se reutilizan los candidatos sin repetir las consultas a Ollama; si cambian, se calcula un resultado nuevo. Una ventana que falló no se considera un análisis completo y no queda almacenada.
 
 La frase de contexto del clip se conserva en sus metadatos y se muestra en la Biblioteca, pero ya no se añade como texto incrustado al vídeo. Esta mejora aplica a clips nuevos; los MP4 existentes no se modifican.
 

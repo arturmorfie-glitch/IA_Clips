@@ -1,0 +1,96 @@
+import json
+import tempfile
+import unittest
+from pathlib import Path
+from unittest.mock import patch
+
+import analyze
+
+
+class AnalysisCacheTests(unittest.TestCase):
+    def setUp(self):
+        self.temp_dir = tempfile.TemporaryDirectory()
+        self.original_transcripts_dir = analyze.DIRS["Transcripts"]
+        analyze.DIRS["Transcripts"] = Path(self.temp_dir.name)
+        self.transcript = {
+            "language": "es",
+            "segments": [{"start": 0.0, "end": 40.0, "text": "Una idea completa termina aquí."}],
+        }
+
+    def tearDown(self):
+        analyze.DIRS["Transcripts"] = self.original_transcripts_dir
+        self.temp_dir.cleanup()
+
+    @staticmethod
+    def response():
+        scores = {name: 9 for name in analyze.W}
+        return json.dumps({"clips": [{
+            "start": 0,
+            "end": 40,
+            "title": "Una idea completa",
+            "context_line": "Contexto breve",
+            "self_contained": 0.9,
+            **scores,
+        }]})
+
+    def test_reuses_selection_without_calling_the_model_again(self):
+        with patch.object(analyze, "summarize_once", return_value="Resumen") as summarize, \
+                patch.object(analyze, "chat", return_value=self.response()) as chat:
+            first = analyze.select(self.transcript, top_n=1)
+
+        with patch.object(analyze, "summarize_once", side_effect=AssertionError("summary cache miss")), \
+                patch.object(analyze, "chat", side_effect=AssertionError("analysis cache miss")):
+            second = analyze.select(self.transcript, top_n=1)
+
+        self.assertEqual(first, second)
+        summarize.assert_called_once()
+        chat.assert_called_once()
+
+    def test_transcript_and_requested_count_are_part_of_the_cache_key(self):
+        with patch.object(analyze, "summarize_once", return_value="Resumen"), \
+                patch.object(analyze, "chat", return_value=self.response()) as chat:
+            analyze.select(self.transcript, top_n=1)
+            analyze.select(self.transcript, top_n=2)
+            changed = {
+                **self.transcript,
+                "segments": [{"start": 0.0, "end": 40.0, "text": "Una historia distinta termina aquí."}],
+            }
+            analyze.select(changed, top_n=1)
+
+        self.assertEqual(chat.call_count, 3)
+
+    def test_failed_window_is_not_cached_as_a_complete_selection(self):
+        with patch.object(analyze, "summarize_once", return_value="Resumen"), \
+                patch.object(analyze, "chat", side_effect=RuntimeError("temporary model error")) as chat:
+            self.assertEqual(analyze.select(self.transcript, top_n=1), [])
+            cache_path = analyze.analysis_cache_path(self.transcript, top_n=1)
+            self.assertFalse(cache_path.exists())
+
+            chat.side_effect = None
+            chat.return_value = self.response()
+            self.assertTrue(analyze.select(self.transcript, top_n=1))
+
+        self.assertEqual(chat.call_count, 2)
+
+    def test_corrupt_cache_is_recomputed(self):
+        cache_path = analyze.analysis_cache_path(self.transcript, top_n=1)
+        cache_path.parent.mkdir(parents=True, exist_ok=True)
+        cache_path.write_text("{", encoding="utf-8")
+
+        with patch.object(analyze, "summarize_once", return_value="Resumen"), \
+                patch.object(analyze, "chat", return_value=self.response()) as chat:
+            result = analyze.select(self.transcript, top_n=1)
+
+        self.assertTrue(result)
+        chat.assert_called_once()
+        self.assertTrue(analyze.valid_cached_clips(
+            json.loads(cache_path.read_text(encoding="utf-8"))["clips"]
+        ))
+
+    def test_cache_validation_rejects_boolean_timestamps(self):
+        clip = {"start": True, "end": 40, "score": 80, "title": "Clip"}
+        self.assertFalse(analyze.valid_cached_clips([clip]))
+
+
+if __name__ == "__main__":
+    unittest.main()

@@ -6,9 +6,12 @@ for p in site.getsitepackages():              # DLLs CUDA 12 para ctranslate2
         if os.path.isdir(d): os.add_dll_directory(d); os.environ["PATH"] = d + os.pathsep + os.environ["PATH"]
 from faster_whisper import WhisperModel
 from config import *
-from hardware import gpu_is_safe
+from hardware import WHISPER_GPU_ENABLED, whisper_gpu_is_safe
 
 import subprocess, numpy as np
+
+WHISPER_CPU_THREADS = min(12, os.cpu_count() or 12)
+
 def load_audio(path):
     out = subprocess.run(["ffmpeg","-nostdin","-i",str(path),"-vn","-ac","1","-ar","16000","-f","f32le","-"],
                          capture_output=True, check=True).stdout
@@ -26,7 +29,7 @@ def serialize_segments(segments, monitor_gpu=False):
     last_check = time.monotonic()
     for segment in segments:
         if monitor_gpu and time.monotonic() - last_check >= 3:
-            if not gpu_is_safe():
+            if not whisper_gpu_is_safe():
                 raise RuntimeError("Whisper detuvo CUDA por el limite de seguridad de la GPU.")
             last_check = time.monotonic()
         output.append({
@@ -40,12 +43,19 @@ def transcribe(video, name):
     out = DIRS["Transcripts"] / f"{name}.json"
     if out.exists(): return json.loads(out.read_text(encoding="utf-8"))
     audio = load_audio(video)
-    use_cuda = gpu_is_safe(min_free_memory_mb=4500)
+    use_cuda = whisper_gpu_is_safe(min_free_memory_mb=4500)
     if not use_cuda:
-        print("GPU sin margen termico/VRAM suficiente; Whisper se ejecutara en CPU.")
+        if WHISPER_GPU_ENABLED:
+            print(f"GPU fuera del limite de seguridad; Whisper se ejecutara en CPU ({WHISPER_CPU_THREADS} hilos).")
+        else:
+            print(f"GPU de Whisper desactivada; se ejecutara en CPU ({WHISPER_CPU_THREADS} hilos).")
     try:
-        m = WhisperModel(WHISPER_MODEL, device="cuda" if use_cuda else "cpu",
-                         compute_type="float16" if use_cuda else "int8")
+        if use_cuda:
+            print("Whisper se ejecutara en CUDA (float16).")
+            m = WhisperModel(WHISPER_MODEL, device="cuda", compute_type="float16")
+        else:
+            m = WhisperModel(WHISPER_MODEL, device="cpu", compute_type="int8",
+                             cpu_threads=WHISPER_CPU_THREADS)
         segs, info = m.transcribe(audio, vad_filter=True, word_timestamps=True,
                                   beam_size=5, condition_on_previous_text=False)
         serialized = serialize_segments(segs, monitor_gpu=use_cuda)
@@ -58,7 +68,8 @@ def transcribe(video, name):
         gc.collect()
         if torch.cuda.is_available():
             torch.cuda.empty_cache()
-        m = WhisperModel(WHISPER_MODEL, device="cpu", compute_type="int8")
+        m = WhisperModel(WHISPER_MODEL, device="cpu", compute_type="int8",
+                         cpu_threads=WHISPER_CPU_THREADS)
         segs, info = m.transcribe(audio, vad_filter=True, word_timestamps=True,
                                   beam_size=5, condition_on_previous_text=False)
         serialized = serialize_segments(segs)

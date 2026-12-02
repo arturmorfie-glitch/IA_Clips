@@ -2,12 +2,16 @@
 setlocal
 set "ROOT=%~dp0"
 set "VF_CPU_ONLY=1"
+set "VF_WHISPER_GPU=0"
 if /I "%~1"=="--auto-gpu" (
   set "VF_CPU_ONLY=0"
+  set "VF_WHISPER_GPU=1"
+) else if /I "%~1"=="--whisper-gpu" (
+  set "VF_WHISPER_GPU=1"
 ) else if "%~1"=="" (
   set "VF_CPU_ONLY=1"
 ) else if /I not "%~1"=="--cpu-only" (
-  echo Uso: run_ui.bat [--cpu-only^|--auto-gpu]
+  echo Uso: run_ui.bat [--cpu-only^|--whisper-gpu^|--auto-gpu]
   exit /b 2
 )
 
@@ -21,6 +25,8 @@ if not errorlevel 1 (
 cd /d "%ROOT%app"
 if "%VF_CPU_ONLY%"=="0" (
   echo Iniciando modo GPU automatico. Si vuelve a fallar el controlador, deten el proceso.
+) else if "%VF_WHISPER_GPU%"=="1" (
+  echo Iniciando Whisper en GPU con proteccion; Ollama y edicion seguiran en CPU.
 ) else (
   echo Iniciando ViralClip en modo CPU-only seguro...
 )

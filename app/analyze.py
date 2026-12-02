@@ -1,6 +1,9 @@
-import json, re, requests
+import hashlib, json, math, re, requests, tempfile
+from pathlib import Path
 from config import *
 from hardware import ollama_gpu_options
+
+ANALYSIS_CACHE_VERSION = 1
 
 SCHEMA = {"type":"object","properties":{"clips":{"type":"array","items":{"type":"object",
   "properties":{"start":{"type":"number"},"end":{"type":"number"},"title":{"type":"string"},
@@ -73,10 +76,101 @@ def viral_score(c):
     base = sum(W[k] * min(max(c.get(k, 0), 0), 10) for k in W) * 10
     return base * (0.3 + 0.7 * min(max(c.get("self_contained", 0), 0), 1))
 
+
+def analysis_cache_path(data, top_n):
+    digest = hashlib.sha256()
+    settings = {
+        "version": ANALYSIS_CACHE_VERSION,
+        "language": data.get("language"),
+        "model": LLM_MODEL,
+        "top_n": top_n,
+        "prompt": PROMPT,
+        "schema": SCHEMA,
+        "min_sec": MIN_SEC,
+        "max_sec": MAX_SEC,
+        "min_score": MIN_SCORE,
+        "fallback_score": MIN_FALLBACK_SCORE,
+        "min_self": MIN_SELF,
+        "weights": W,
+        "summary_limit": MAX_SINGLE_SUMMARY_CHARS,
+        "window_size": 480,
+        "window_overlap": 90,
+    }
+    digest.update(json.dumps(settings, ensure_ascii=False, sort_keys=True, separators=(",", ":")).encode("utf-8"))
+    for segment in data["segments"]:
+        content = json.dumps(
+            [segment["start"], segment["end"], segment["text"]],
+            ensure_ascii=False,
+            separators=(",", ":"),
+        )
+        digest.update(b"\n")
+        digest.update(content.encode("utf-8"))
+    return DIRS["Transcripts"] / "analysis_cache" / f"{digest.hexdigest()}.json"
+
+
+def finite_number(value):
+    return type(value) is int or (type(value) is float and math.isfinite(value))
+
+
+def valid_cached_clips(value):
+    if not isinstance(value, list):
+        return False
+    for clip in value:
+        if not isinstance(clip, dict):
+            return False
+        start, end, score = clip.get("start"), clip.get("end"), clip.get("score")
+        if (not finite_number(start) or not finite_number(end)
+                or end <= start or not finite_number(score)
+                or not isinstance(clip.get("title"), str)):
+            return False
+    return True
+
+
+def load_analysis_cache(path):
+    try:
+        cached = json.loads(path.read_text(encoding="utf-8"))
+    except FileNotFoundError:
+        return None
+    except (OSError, json.JSONDecodeError, UnicodeDecodeError) as exc:
+        print(f"No se pudo leer la caché de análisis; se recalculará: {exc}")
+        return None
+    if not isinstance(cached, dict) or cached.get("version") != ANALYSIS_CACHE_VERSION \
+            or not valid_cached_clips(cached.get("clips")):
+        print(f"Caché de análisis inválida; se recalculará: {path.name}")
+        return None
+    return cached["clips"]
+
+
+def save_analysis_cache(path, clips):
+    temporary_path = None
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        with tempfile.NamedTemporaryFile(
+                mode="w", encoding="utf-8", dir=path.parent, prefix=f".{path.stem}.",
+                suffix=".tmp", delete=False) as temporary_file:
+            temporary_path = Path(temporary_file.name)
+            json.dump({"version": ANALYSIS_CACHE_VERSION, "clips": clips},
+                      temporary_file, ensure_ascii=False, separators=(",", ":"))
+        temporary_path.replace(path)
+    except OSError as exc:
+        print(f"No se pudo guardar la caché de análisis; el resultado sigue disponible: {exc}")
+        if temporary_path is not None:
+            try:
+                temporary_path.unlink(missing_ok=True)
+            except OSError as cleanup_error:
+                print(f"No se pudo limpiar el archivo temporal de caché: {cleanup_error}")
+
+
 def select(data, top_n=TOP_N):
     segs = data["segments"]
     if not segs:
         raise RuntimeError("No se encontro voz transcribible. Comprueba que el video tenga una pista de audio con dialogo.")
+    cache_path = analysis_cache_path(data, top_n)
+    cached = load_analysis_cache(cache_path)
+    if cached is not None:
+        print(f"Análisis reutilizado desde caché: {cache_path.name}")
+        return cached
+
     full_transcript = fmt_segs(segs)
     if len(full_transcript) <= MAX_SINGLE_SUMMARY_CHARS:
         summary = summarize_once(segs)
@@ -87,12 +181,16 @@ def select(data, top_n=TOP_N):
         print("RESUMEN:", summary[:400].replace("\n", " "))
         candidate_windows = list(windows(segs))
     found = []
+    cacheable = True
     for win in candidate_windows:
         if not win: continue
         try: cands = json.loads(chat(PROMPT.format(summary=summary, count=top_n,
                                                    mn=MIN_SEC, mx=MAX_SEC, text=fmt_segs(win)),
                                      fmt=SCHEMA, temp=0.3))["clips"]
-        except Exception as ex: print("ventana omitida:", ex); continue
+        except Exception as ex:
+            cacheable = False
+            print("ventana omitida:", ex)
+            continue
         for c in cands:
             c["start"], c["end"] = fit(c["start"], c["end"], segs)
             d = c["end"] - c["start"]; c["score"] = round(viral_score(c), 1)
@@ -115,4 +213,6 @@ def select(data, top_n=TOP_N):
                 break
         if len(chosen) == top_n:
             break
+    if cacheable:
+        save_analysis_cache(cache_path, chosen)
     return chosen

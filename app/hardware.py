@@ -6,6 +6,7 @@ GPU_MAX_TEMP_C = 80
 GPU_MIN_FREE_MEMORY_MB = 1400
 GPU_MAX_UTILIZATION = 92
 GPU_CPU_ONLY = os.environ.get("VF_CPU_ONLY", "1").strip().lower() not in {"0", "false", "no", "off"}
+WHISPER_GPU_ENABLED = os.environ.get("VF_WHISPER_GPU", "0").strip().lower() in {"1", "true", "yes", "on"}
 
 
 def gpu_status():
@@ -21,14 +22,26 @@ def gpu_status():
         return None
 
 
-def gpu_status_is_safe(status, min_free_memory_mb=GPU_MIN_FREE_MEMORY_MB):
-    return bool(not GPU_CPU_ONLY and status and status["temperature"] < GPU_MAX_TEMP_C
+def telemetry_is_safe(status, min_free_memory_mb=GPU_MIN_FREE_MEMORY_MB):
+    return bool(status and status["temperature"] < GPU_MAX_TEMP_C
                 and status["free_memory"] >= min_free_memory_mb
                 and status["utilization"] < GPU_MAX_UTILIZATION)
 
 
+def gpu_status_is_safe(status, min_free_memory_mb=GPU_MIN_FREE_MEMORY_MB):
+    return bool(not GPU_CPU_ONLY and telemetry_is_safe(status, min_free_memory_mb))
+
+
+def whisper_gpu_status_is_safe(status, min_free_memory_mb=GPU_MIN_FREE_MEMORY_MB):
+    return bool(WHISPER_GPU_ENABLED and telemetry_is_safe(status, min_free_memory_mb))
+
+
 def gpu_is_safe(min_free_memory_mb=GPU_MIN_FREE_MEMORY_MB):
     return gpu_status_is_safe(gpu_status(), min_free_memory_mb)
+
+
+def whisper_gpu_is_safe(min_free_memory_mb=GPU_MIN_FREE_MEMORY_MB):
+    return whisper_gpu_status_is_safe(gpu_status(), min_free_memory_mb)
 
 
 def ollama_gpu_options():

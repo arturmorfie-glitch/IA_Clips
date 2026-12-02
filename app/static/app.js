@@ -48,14 +48,19 @@ async function loadStatus() {
     const gpuDetail = status.gpu_temperature == null
       ? "telemetría no disponible · CPU por seguridad"
       : `${status.gpu_temperature}°C · ${(status.gpu_memory_free / 1024).toFixed(1)} GB libres`;
-    const gpuSafety = status.gpu_mode === "CPU-only"
-      ? "CPU-only activado"
-      : status.gpu_safe ? "GPU en rango" : "protección activa";
+    const gpuSafety = status.whisper_gpu_enabled
+      ? status.whisper_gpu_safe ? "Whisper CUDA habilitada · Ollama CPU" : "Whisper CPU · protección GPU"
+      : status.gpu_mode === "CPU-only"
+        ? "CPU-only activado"
+        : status.gpu_safe ? "GPU en rango" : "protección activa";
     const ollamaDetail = status.ollama
       ? `Ollama · ${status.models.length} modelo${status.models.length === 1 ? "" : "s"}`
       : "Ollama · desconectado";
     document.getElementById("ollamaStatus").textContent = `${gpuSafety} · ${gpuDetail} · ${ollamaDetail}`;
-    document.querySelector(".pulse").classList.toggle("warning", !status.gpu_safe);
+    document.querySelector(".pulse").classList.toggle(
+      "warning",
+      status.whisper_gpu_enabled ? !status.whisper_gpu_safe : !status.gpu_safe
+    );
   } catch {
     document.getElementById("gpuName").textContent = "API desconectada";
   }
