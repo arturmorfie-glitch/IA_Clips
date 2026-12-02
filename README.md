@@ -10,18 +10,24 @@ En PowerShell o CMD, desde la carpeta del proyecto:
 .\run_ui.bat
 ```
 
-Para abrir ViralClip con doble clic y sin dejar una ventana de terminal, ejecuta una vez `create_desktop_shortcut.ps1`. Se creará **ViralClip Studio** en el Escritorio. El acceso directo habilita Whisper CUDA de forma protegida, mantiene Ollama y la edición en CPU, espera a que responda el servidor y abre el navegador; si ya está activo, abre la instancia existente. Los mensajes de inicio quedan en `Logs/viralclip-launcher.log`.
+Para abrir ViralClip con doble clic y sin dejar una ventana de terminal, ejecuta una vez `create_desktop_shortcut.ps1`. Se creará **ViralClip Studio** en el Escritorio. El acceso directo permite compartir la GPU por etapas: Whisper para transcribir, hasta 22 capas de Ollama durante el análisis y NVENC durante el render. Ollama solo inicia en GPU con al menos 6,5 GB libres y mantiene una reserva runtime de 1,5 GB; YOLO y la generación de metadatos permanecen en CPU. El servidor comprueba temperatura, memoria y utilización antes de iniciar cada etapa; si no hay margen, usa CPU. Los errores HTTP de Ollama se reintentan en CPU y un fallo de NVENC vuelve a x264. Espera a que responda y abre el navegador; si ya está activo, abre la instancia existente. Los mensajes de inicio quedan en `Logs/viralclip-launcher.log`.
 
-El acceso directo prueba CUDA solo para Whisper cuando la temperatura, la VRAM y la utilización están dentro de los límites. Si no pasan las comprobaciones o CUDA falla, Whisper vuelve automáticamente a CPU. Para mantener todo en CPU:
+El acceso directo usa el modo GPU por etapas. Para mantener todo en CPU:
 
 ```powershell
 .\run_ui.bat --cpu-only
 ```
 
-Para iniciar solo Whisper en GPU desde una terminal:
+Para usar GPU solo en Whisper:
 
 ```powershell
 .\run_ui.bat --whisper-gpu
+```
+
+Para repartir GPU entre Whisper, Ollama y NVENC, sin habilitar YOLO en GPU:
+
+```powershell
+.\run_ui.bat --split-gpu
 ```
 
 En Git Bash, usa el lanzador Bash (no el `.bat`):
@@ -36,13 +42,19 @@ Para usar CPU-only en Git Bash:
 ./run_ui.sh --cpu-only
 ```
 
-También puedes iniciar Whisper en GPU desde Git Bash, conservando Ollama y edición en CPU:
+También puedes iniciar solo Whisper en GPU desde Git Bash:
 
 ```bash
 ./run_ui.sh --whisper-gpu
 ```
 
-El modo GPU automático habilita GPU también para Ollama y edición; es más exigente en VRAM y sigue siendo opcional:
+Para repartir GPU por etapas desde Git Bash:
+
+```bash
+./run_ui.sh --split-gpu
+```
+
+El modo completamente automático también activa el seguimiento YOLO en GPU y es más exigente en VRAM:
 
 ```powershell
 .\run_ui.bat --auto-gpu

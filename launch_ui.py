@@ -118,6 +118,8 @@ def open_app():
         environment = os.environ.copy()
         environment["VF_CPU_ONLY"] = "1"
         environment.setdefault("VF_WHISPER_GPU", "1")
+        environment.setdefault("VF_OLLAMA_GPU", "1")
+        environment.setdefault("VF_NVENC_GPU", "1")
         environment["PYTHONUNBUFFERED"] = "1"
 
         try:

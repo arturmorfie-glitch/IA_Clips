@@ -2,7 +2,7 @@ import json
 import tempfile
 import unittest
 from pathlib import Path
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 import analyze
 
@@ -58,6 +58,32 @@ class AnalysisCacheTests(unittest.TestCase):
             analyze.select(changed, top_n=1)
 
         self.assertEqual(chat.call_count, 3)
+
+    def test_cpu_and_gpu_analysis_use_distinct_cache_entries(self):
+        with patch.object(analyze, "ollama_gpu_options", side_effect=[
+                {"num_gpu": 0}, {"num_gpu": 22}]):
+            cpu_path = analyze.analysis_cache_path(self.transcript, top_n=1, use_gpu=False)
+            gpu_path = analyze.analysis_cache_path(self.transcript, top_n=1, use_gpu=True)
+        self.assertNotEqual(cpu_path, gpu_path)
+
+    def test_ollama_gpu_error_retries_once_in_cpu_mode(self):
+        gpu_response = Mock()
+        gpu_response.raise_for_status.side_effect = analyze.requests.HTTPError("GPU out of memory")
+        cpu_response = Mock()
+        cpu_response.json.return_value = {"message": {"content": "Resumen local"}}
+        gpu_state = {"enabled": True, "failed": False}
+
+        with patch.object(analyze, "ollama_gpu_options", return_value={"num_gpu": 22}), \
+                patch.object(analyze.requests, "post", side_effect=[gpu_response, cpu_response]) as post, \
+                patch.object(analyze, "release_ollama_models") as release:
+            result = analyze.chat("Resume este video", gpu_state=gpu_state)
+
+        self.assertEqual(result, "Resumen local")
+        self.assertEqual(post.call_count, 2)
+        self.assertEqual(post.call_args_list[0].kwargs["json"]["options"]["num_gpu"], 22)
+        self.assertEqual(post.call_args_list[1].kwargs["json"]["options"]["num_gpu"], 0)
+        self.assertEqual(gpu_state, {"enabled": False, "failed": True})
+        release.assert_called_once()
 
     def test_failed_window_is_not_cached_as_a_complete_selection(self):
         with patch.object(analyze, "summarize_once", return_value="Resumen"), \

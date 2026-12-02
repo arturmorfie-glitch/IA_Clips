@@ -1,9 +1,14 @@
 import hashlib, json, math, re, requests, tempfile
 from pathlib import Path
 from config import *
-from hardware import ollama_gpu_options
+from hardware import (
+    gpu_status,
+    ollama_gpu_options,
+    ollama_gpu_resources_are_safe,
+    release_ollama_models,
+)
 
-ANALYSIS_CACHE_VERSION = 1
+ANALYSIS_CACHE_VERSION = 2
 
 SCHEMA = {"type":"object","properties":{"clips":{"type":"array","items":{"type":"object",
   "properties":{"start":{"type":"number"},"end":{"type":"number"},"title":{"type":"string"},
@@ -30,12 +35,41 @@ TRANSCRIPCIÓN:
 {text}
 """
 
-def chat(prompt, fmt=None, temp=0.2):
+def chat(prompt, fmt=None, temp=0.2, gpu_state=None):
+    gpu_options = ollama_gpu_options(bool(gpu_state and gpu_state["enabled"]))
+    use_gpu = gpu_options["num_gpu"] > 0
     body = {"model": LLM_MODEL, "stream": False, "think": False, "keep_alive": "10m",
-            "options": {"num_ctx": 16384, "temperature": temp, **ollama_gpu_options()},
+            "options": {"num_ctx": 16384, "temperature": temp, **gpu_options},
             "messages": [{"role": "user", "content": prompt}]}
     if fmt: body["format"] = fmt
-    return requests.post(OLLAMA_URL, json=body, timeout=900).json()["message"]["content"]
+    try:
+        response = requests.post(OLLAMA_URL, json=body, timeout=900)
+        response.raise_for_status()
+        payload = response.json()
+        if "error" in payload:
+            raise requests.HTTPError(str(payload["error"]), response=response)
+    except requests.HTTPError as exc:
+        if not use_gpu:
+            raise
+        print(f"Ollama GPU fallo; se libera VRAM y se reintenta en CPU: {exc}")
+        gpu_state["enabled"] = False
+        gpu_state["failed"] = True
+        release_ollama_models((LLM_MODEL,), OLLAMA_URL)
+        cpu_body = {**body, "options": {**body["options"], "num_gpu": 0}}
+        response = requests.post(OLLAMA_URL, json=cpu_body, timeout=900)
+        response.raise_for_status()
+        payload = response.json()
+        if "error" in payload:
+            raise RuntimeError(f"Ollama fallo en CPU: {payload['error']}")
+        return payload["message"]["content"]
+
+    content = payload["message"]["content"]
+    if use_gpu and not ollama_gpu_resources_are_safe(gpu_status()):
+        print("Ollama completo la peticion, pero el margen de GPU bajo; el resto del analisis seguira en CPU.")
+        gpu_state["enabled"] = False
+        gpu_state["failed"] = True
+        release_ollama_models((LLM_MODEL,), OLLAMA_URL)
+    return content
 
 def windows(segs, size=480, overlap=90):
     t, end = 0, segs[-1]["end"]
@@ -46,18 +80,20 @@ def windows(segs, size=480, overlap=90):
 def fmt_segs(segs):
     return "\n".join(f"[{s['start']:.1f}-{s['end']:.1f}] {s['text']}" for s in segs)
 
-def summarize(segs):
+def summarize(segs, gpu_state=None):
     parts = []
     for win in windows(segs, size=600, overlap=0):
         if win:
-            r = chat("Resume en 3 o 4 frases lo que ocurre en este fragmento (quién habla, de qué, qué pasa). Solo hechos del texto.\n\n" + fmt_segs(win))
+            r = chat("Resume en 3 o 4 frases lo que ocurre en este fragmento (quién habla, de qué, qué pasa). Solo hechos del texto.\n\n" + fmt_segs(win),
+                     gpu_state=gpu_state)
             parts.append(f"[{win[0]['start']:.0f}s-{win[-1]['end']:.0f}s] {r}")
-    return chat("Con estos resúmenes por fragmentos escribe un resumen global de 5 o 6 frases: tema, personas y hilo de la historia. Solo hechos.\n\n" + "\n".join(parts))
+    return chat("Con estos resúmenes por fragmentos escribe un resumen global de 5 o 6 frases: tema, personas y hilo de la historia. Solo hechos.\n\n" + "\n".join(parts),
+                gpu_state=gpu_state)
 
-def summarize_once(segs):
+def summarize_once(segs, gpu_state=None):
     prompt = ("Resume en 5 o 6 frases el tema, las personas y el hilo global del vídeo. "
               "Usa solo hechos de la transcripción.\n\n" + fmt_segs(segs))
-    return chat(prompt)
+    return chat(prompt, gpu_state=gpu_state)
 
 END = re.compile(r"[.!?…»”\"')]\s*$")
 
@@ -77,12 +113,16 @@ def viral_score(c):
     return base * (0.3 + 0.7 * min(max(c.get("self_contained", 0), 0), 1))
 
 
-def analysis_cache_path(data, top_n):
+def analysis_cache_path(data, top_n, use_gpu=False):
     digest = hashlib.sha256()
     settings = {
         "version": ANALYSIS_CACHE_VERSION,
         "language": data.get("language"),
         "model": LLM_MODEL,
+        "ollama_gpu_options": ollama_gpu_options(use_gpu),
+        "num_ctx": 16384,
+        "summary_temperature": 0.2,
+        "selection_temperature": 0.3,
         "top_n": top_n,
         "prompt": PROMPT,
         "schema": SCHEMA,
@@ -161,23 +201,24 @@ def save_analysis_cache(path, clips):
                 print(f"No se pudo limpiar el archivo temporal de caché: {cleanup_error}")
 
 
-def select(data, top_n=TOP_N):
+def select(data, top_n=TOP_N, use_gpu=False):
     segs = data["segments"]
     if not segs:
         raise RuntimeError("No se encontro voz transcribible. Comprueba que el video tenga una pista de audio con dialogo.")
-    cache_path = analysis_cache_path(data, top_n)
+    cache_path = analysis_cache_path(data, top_n, use_gpu)
     cached = load_analysis_cache(cache_path)
     if cached is not None:
         print(f"Análisis reutilizado desde caché: {cache_path.name}")
         return cached
 
+    gpu_state = {"enabled": use_gpu, "failed": False}
     full_transcript = fmt_segs(segs)
     if len(full_transcript) <= MAX_SINGLE_SUMMARY_CHARS:
-        summary = summarize_once(segs)
+        summary = summarize_once(segs, gpu_state)
         candidate_windows = list(windows(segs))
         print(f"Resumen global en una pasada ({len(full_transcript)} caracteres).")
     else:
-        summary = summarize(segs)
+        summary = summarize(segs, gpu_state)
         print("RESUMEN:", summary[:400].replace("\n", " "))
         candidate_windows = list(windows(segs))
     found = []
@@ -186,7 +227,7 @@ def select(data, top_n=TOP_N):
         if not win: continue
         try: cands = json.loads(chat(PROMPT.format(summary=summary, count=top_n,
                                                    mn=MIN_SEC, mx=MAX_SEC, text=fmt_segs(win)),
-                                     fmt=SCHEMA, temp=0.3))["clips"]
+                                     fmt=SCHEMA, temp=0.3, gpu_state=gpu_state))["clips"]
         except Exception as ex:
             cacheable = False
             print("ventana omitida:", ex)
@@ -213,6 +254,6 @@ def select(data, top_n=TOP_N):
                 break
         if len(chosen) == top_n:
             break
-    if cacheable:
+    if cacheable and not gpu_state["failed"]:
         save_analysis_cache(cache_path, chosen)
     return chosen

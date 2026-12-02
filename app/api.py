@@ -18,9 +18,13 @@ from pydantic import BaseModel, Field
 from config import DIRS, TOP_N
 from hardware import (
     GPU_CPU_ONLY,
+    NVENC_GPU_ENABLED,
+    OLLAMA_GPU_ENABLED,
     WHISPER_GPU_ENABLED,
     gpu_status,
     gpu_status_is_safe,
+    nvenc_gpu_status_is_safe,
+    ollama_gpu_status_is_safe,
     whisper_gpu_status_is_safe,
 )
 from pipeline import process
@@ -179,6 +183,19 @@ def status():
     except requests.RequestException:
         pass
     gpu = gpu_status()
+    gpu_stages = [
+        name for enabled, name in (
+            (WHISPER_GPU_ENABLED, "Whisper"),
+            (OLLAMA_GPU_ENABLED, "Ollama"),
+            (NVENC_GPU_ENABLED, "NVENC"),
+        ) if enabled
+    ]
+    if not GPU_CPU_ONLY:
+        gpu_mode = "automatico"
+    elif gpu_stages:
+        gpu_mode = "GPU por etapas: " + "/".join(gpu_stages)
+    else:
+        gpu_mode = "CPU-only"
     return {
         "gpu": torch.cuda.get_device_name(0) if torch.cuda.is_available() else None,
         "cuda": torch.cuda.is_available(),
@@ -187,11 +204,11 @@ def status():
         "gpu_safe": gpu_status_is_safe(gpu),
         "whisper_gpu_enabled": WHISPER_GPU_ENABLED,
         "whisper_gpu_safe": whisper_gpu_status_is_safe(gpu, min_free_memory_mb=4500),
-        "gpu_mode": (
-            "Whisper CUDA / resto CPU"
-            if WHISPER_GPU_ENABLED and GPU_CPU_ONLY
-            else "CPU-only" if GPU_CPU_ONLY else "automatico"
-        ),
+        "ollama_gpu_enabled": OLLAMA_GPU_ENABLED,
+        "ollama_gpu_safe": ollama_gpu_status_is_safe(gpu),
+        "nvenc_gpu_enabled": NVENC_GPU_ENABLED,
+        "nvenc_gpu_safe": nvenc_gpu_status_is_safe(gpu),
+        "gpu_mode": gpu_mode,
         "ollama": ollama,
         "models": models,
         "queue": len(queue),

@@ -1,7 +1,7 @@
 import os, subprocess, time, cv2, numpy as np
 from scipy.ndimage import uniform_filter1d
 from ultralytics import YOLO
-from hardware import gpu_is_safe
+from hardware import gpu_is_safe, gpu_status, nvenc_gpu_is_safe, nvenc_gpu_resources_are_safe
 
 YOLO_IMAGE_SIZE = 640
 YOLO_FRAME_STRIDE = 3
@@ -155,7 +155,7 @@ def render_vertical(clip, ass_name, out, cwd):
         raise RuntimeError("El video tiene dimensiones incompatibles con el recorte vertical.")
     logp = os.path.join(cwd, "ffmpeg_render.log")
     encoders = []
-    if gpu_is_safe():
+    if nvenc_gpu_is_safe():
         encoders.append(["-c:v","h264_nvenc","-preset","p4","-rc","vbr","-cq","17","-b:v","20M",
                          "-maxrate","24M","-bufsize","48M"])
     else:
@@ -181,7 +181,7 @@ def render_vertical(clip, ass_name, out, cwd):
                         break
                     if i % frame_step == 0:
                         if encoder[1] == "h264_nvenc" and time.monotonic() - last_safety_check >= 3:
-                            if not gpu_is_safe():
+                            if not nvenc_gpu_resources_are_safe(gpu_status()):
                                 gpu_limit_hit = True
                                 ff.kill()
                                 break

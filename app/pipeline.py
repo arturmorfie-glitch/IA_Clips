@@ -1,7 +1,7 @@
 import sys, json, shutil, time, re
 from pathlib import Path
 from config import *
-from hardware import release_ollama_models
+from hardware import OLLAMA_GPU_ENABLED, ollama_gpu_is_safe, release_ollama_models
 from transcribe import transcribe
 from analyze import select
 from subs import make_ass
@@ -28,10 +28,16 @@ def process(video, progress=None, max_clips=TOP_N, quality="ultra"):
     if not data.get("segments"):
         raise RuntimeError("No se encontro voz transcribible. El video podria estar sin audio, en otro idioma no detectado o contener solo musica/ruido.")
     words = [w for s in data["segments"] for w in s["words"]]
-    update("Analizando fragmentos virales")
+    use_ollama_gpu = ollama_gpu_is_safe()
+    if OLLAMA_GPU_ENABLED and use_ollama_gpu:
+        update("Analizando fragmentos virales con Ollama en GPU")
+    elif OLLAMA_GPU_ENABLED:
+        update("VRAM fuera del margen seguro; análisis en CPU")
+    else:
+        update("Analizando fragmentos virales")
     stage_start = time.perf_counter()
     try:
-        clips = select(data, top_n=max_clips)
+        clips = select(data, top_n=max_clips, use_gpu=use_ollama_gpu)
     finally:
         release_ollama_models((LLM_MODEL,), OLLAMA_URL)
     stage_seconds["analysis"] = round(time.perf_counter() - stage_start, 1)

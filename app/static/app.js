@@ -48,8 +48,16 @@ async function loadStatus() {
     const gpuDetail = status.gpu_temperature == null
       ? "telemetría no disponible · CPU por seguridad"
       : `${status.gpu_temperature}°C · ${(status.gpu_memory_free / 1024).toFixed(1)} GB libres`;
-    const gpuSafety = status.whisper_gpu_enabled
-      ? status.whisper_gpu_safe ? "Whisper CUDA habilitada · Ollama CPU" : "Whisper CPU · protección GPU"
+    const gpuStages = [
+      status.whisper_gpu_enabled && ["Whisper", status.whisper_gpu_safe],
+      status.ollama_gpu_enabled && ["Ollama", status.ollama_gpu_safe],
+      status.nvenc_gpu_enabled && ["NVENC", status.nvenc_gpu_safe],
+    ].filter(Boolean);
+    const gpuStagesSafe = gpuStages.every(([, safe]) => safe);
+    const gpuSafety = gpuStages.length
+      ? gpuStagesSafe
+        ? `${gpuStages.map(([name]) => name).join(" · ")} por etapas`
+        : "Protección activa · una o más etapas usarán CPU"
       : status.gpu_mode === "CPU-only"
         ? "CPU-only activado"
         : status.gpu_safe ? "GPU en rango" : "protección activa";
@@ -57,10 +65,8 @@ async function loadStatus() {
       ? `Ollama · ${status.models.length} modelo${status.models.length === 1 ? "" : "s"}`
       : "Ollama · desconectado";
     document.getElementById("ollamaStatus").textContent = `${gpuSafety} · ${gpuDetail} · ${ollamaDetail}`;
-    document.querySelector(".pulse").classList.toggle(
-      "warning",
-      status.whisper_gpu_enabled ? !status.whisper_gpu_safe : !status.gpu_safe
-    );
+    document.querySelector(".pulse").classList.toggle("warning", gpuStages.length
+      ? !gpuStagesSafe : !status.gpu_safe);
   } catch {
     document.getElementById("gpuName").textContent = "API desconectada";
   }
