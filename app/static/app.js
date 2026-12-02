@@ -490,6 +490,14 @@ function renderPublishingDestinations(providers) {
     privacy.dataset.publishPrivacy = provider.platform;
     privacy.disabled = !provider.connected;
     const options = provider.account?.privacy_options || [];
+    if (provider.platform === "tiktok") {
+      const placeholder = document.createElement("option");
+      placeholder.value = "";
+      placeholder.textContent = "Selecciona privacidad";
+      placeholder.disabled = true;
+      placeholder.selected = true;
+      privacy.append(placeholder);
+    }
     options.forEach(value => {
       const option = document.createElement("option");
       option.value = value;
@@ -505,9 +513,7 @@ function renderPublishingDestinations(providers) {
       }[value] || value;
       privacy.append(option);
     });
-    if (provider.platform === "tiktok" && options.includes("SELF_ONLY")) {
-      privacy.value = "SELF_ONLY";
-    } else if (options.includes("private")) {
+    if (provider.platform !== "tiktok" && options.includes("private")) {
       privacy.value = "private";
     }
     privacyLabel.append(privacy);
@@ -515,10 +521,16 @@ function renderPublishingDestinations(providers) {
     container.append(row);
   });
   container.querySelectorAll("[data-publish-platform]").forEach(input => {
-    input.addEventListener("change", updatePublishButton);
+    input.addEventListener("change", () => {
+      updatePublishingDisclosure();
+      updatePublishButton();
+    });
   });
   container.querySelectorAll("[data-publish-privacy]").forEach(input => {
-    input.addEventListener("change", updatePublishButton);
+    input.addEventListener("change", () => {
+      updatePublishingDisclosure();
+      updatePublishButton();
+    });
   });
   updatePublishButton();
 }
@@ -590,7 +602,11 @@ async function loadPublishing() {
     document.getElementById("publishingConsent").onchange = updatePublishButton;
     document.getElementById("publishingForm").onsubmit = submitApprovedPublication;
     document.getElementById("publishingTitle").oninput = updatePublishButton;
+    document.getElementById("publishingCommercialDisclosure").onchange = updatePublishingDisclosure;
+    document.getElementById("publishingOwnBrand").onchange = updatePublishingDisclosure;
+    document.getElementById("publishingThirdPartyBrand").onchange = updatePublishingDisclosure;
     prefillPublishingMetadata();
+    updatePublishingDisclosure();
     updatePublishButton();
   } catch (error) {
     toast(`No se pudo cargar Publicación: ${error.message}`);
@@ -632,6 +648,67 @@ function prefillPublishingMetadata() {
     caption.value = `${caption.value}\n${clip.hashtags.join(" ")}`.trim().slice(0, 2200);
   }
   updatePublishButton();
+}
+
+function updatePublishingConsentText(tiktokSelected, thirdPartyBrand) {
+  const text = document.getElementById("publishingConsentText");
+  text.replaceChildren(
+    document.createTextNode(
+      "Confirmo que revisé el clip y autorizo subirlo a las cuentas y con la privacidad seleccionadas."
+    )
+  );
+  if (!tiktokSelected) return;
+
+  text.append(document.createTextNode(" Al publicar, acepto "));
+  if (thirdPartyBrand) {
+    const policy = publishingElement("a", "", "la Política de contenido de marca");
+    policy.href = "https://www.tiktok.com/legal/page/global/bc-policy/en";
+    policy.target = "_blank";
+    policy.rel = "noopener noreferrer";
+    text.append(policy, document.createTextNode(" y "));
+  }
+  const music = publishingElement("a", "", "la Confirmación de uso de música de TikTok");
+  music.href = "https://www.tiktok.com/legal/page/global/music-usage-confirmation/en";
+  music.target = "_blank";
+  music.rel = "noopener noreferrer";
+  text.append(music, document.createTextNode("."));
+}
+
+function updatePublishingDisclosure() {
+  const tiktokSelected = Boolean(document.querySelector('[data-publish-platform="tiktok"]:checked'));
+  const disclosureEnabled = document.getElementById("publishingCommercialDisclosure").checked;
+  const ownBrandInput = document.getElementById("publishingOwnBrand");
+  const thirdPartyBrandInput = document.getElementById("publishingThirdPartyBrand");
+  if (!disclosureEnabled) {
+    ownBrandInput.checked = false;
+    thirdPartyBrandInput.checked = false;
+  }
+  const ownBrand = ownBrandInput.checked;
+  const thirdPartyBrand = thirdPartyBrandInput.checked;
+  const privacy = document.querySelector('[data-publish-privacy="tiktok"]')?.value || "";
+  const section = document.getElementById("publishingCommercial");
+  const options = document.getElementById("publishingCommercialOptions");
+  const hint = document.getElementById("publishingCommercialHint");
+
+  section.hidden = !tiktokSelected;
+  options.hidden = !disclosureEnabled;
+  hint.classList.remove("invalid");
+  if (disclosureEnabled && !ownBrand && !thirdPartyBrand) {
+    hint.textContent = "Selecciona si promocionas tu propio negocio, una marca de terceros o ambos.";
+    hint.classList.add("invalid");
+  } else if (thirdPartyBrand && privacy === "SELF_ONLY") {
+    hint.textContent = "El contenido de marca no puede publicarse con privacidad «Solo yo».";
+    hint.classList.add("invalid");
+  } else if (disclosureEnabled && ownBrand && thirdPartyBrand) {
+    hint.textContent = "TikTok etiquetará el vídeo como contenido promocional y asociación pagada.";
+  } else if (disclosureEnabled && thirdPartyBrand) {
+    hint.textContent = "TikTok etiquetará el vídeo como asociación pagada.";
+  } else if (disclosureEnabled && ownBrand) {
+    hint.textContent = "TikTok etiquetará el vídeo como contenido promocional.";
+  } else {
+    hint.textContent = "Desactivado por defecto; actívalo y elige una opción solo si el contenido es promocional.";
+  }
+  updatePublishingConsentText(tiktokSelected, thirdPartyBrand);
 }
 
 async function saveProviderCredentials(event) {
@@ -682,11 +759,20 @@ function updatePublishButton() {
     const privacy = document.querySelector(`[data-publish-privacy="${input.value}"]`);
     return privacy && privacy.value;
   });
+  const tiktokSelected = selectedPlatforms.some(input => input.value === "tiktok");
+  const disclosureEnabled = document.getElementById("publishingCommercialDisclosure").checked;
+  const ownBrand = document.getElementById("publishingOwnBrand").checked;
+  const thirdPartyBrand = document.getElementById("publishingThirdPartyBrand").checked;
+  const tiktokPrivacy = document.querySelector('[data-publish-privacy="tiktok"]')?.value || "";
+  const validDisclosure = !tiktokSelected || !disclosureEnabled || ownBrand || thirdPartyBrand;
+  const validBrandedPrivacy = !tiktokSelected || !thirdPartyBrand || tiktokPrivacy !== "SELF_ONLY";
   document.getElementById("publishButton").disabled = !(
     document.getElementById("publishingClip").value
     && document.getElementById("publishingTitle").value.trim()
     && selectedPlatforms.length
     && hasPrivacy
+    && validDisclosure
+    && validBrandedPrivacy
     && document.getElementById("publishingConsent").checked
   );
 }
@@ -727,6 +813,10 @@ async function submitApprovedPublication(event) {
         title: document.getElementById("publishingTitle").value.trim(),
         caption: document.getElementById("publishingCaption").value.trim(),
         privacy,
+        brand_content_toggle: platforms.includes("tiktok")
+          && document.getElementById("publishingThirdPartyBrand").checked,
+        brand_organic_toggle: platforms.includes("tiktok")
+          && document.getElementById("publishingOwnBrand").checked,
         confirmed: true,
       }),
     });

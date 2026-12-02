@@ -154,8 +154,20 @@ def init_db():
             error TEXT,
             created_at TEXT NOT NULL,
             updated_at TEXT NOT NULL,
+            brand_content_toggle INTEGER NOT NULL DEFAULT 0,
+            brand_organic_toggle INTEGER NOT NULL DEFAULT 0,
             UNIQUE(request_id, platform)
         )""")
+        publishing_columns = {
+            row["name"] for row in conn.execute(
+                "PRAGMA table_info(publishing_jobs)"
+            ).fetchall()
+        }
+        for column in ("brand_content_toggle", "brand_organic_toggle"):
+            if column not in publishing_columns:
+                conn.execute(
+                    f"ALTER TABLE publishing_jobs ADD COLUMN {column} INTEGER NOT NULL DEFAULT 0"
+                )
         conn.execute(
             "CREATE INDEX IF NOT EXISTS idx_publishing_jobs_created "
             "ON publishing_jobs(created_at DESC)"
@@ -661,6 +673,8 @@ class PublishRequest(BaseModel):
     title: str = Field(min_length=1, max_length=100)
     caption: str = Field(default="", max_length=2200)
     privacy: dict[str, str] = Field(default_factory=dict)
+    brand_content_toggle: bool = False
+    brand_organic_toggle: bool = False
     confirmed: Literal[True]
 
 
@@ -948,6 +962,8 @@ def publishing_worker():
                 row["title"],
                 row["caption"],
                 row["privacy"],
+                brand_content_toggle=bool(row["brand_content_toggle"]),
+                brand_organic_toggle=bool(row["brand_organic_toggle"]),
             )
             with db() as conn:
                 conn.execute(
@@ -991,6 +1007,11 @@ def publish_approved_clip(body: PublishRequest):
         raise HTTPException(400, "No repitas la misma plataforma en una publicación.")
     if len(body.caption) > 2200:
         raise HTTPException(400, "El texto supera el máximo permitido de 2200 caracteres.")
+    if (
+        (body.brand_content_toggle or body.brand_organic_toggle)
+        and "tiktok" not in body.platforms
+    ):
+        raise HTTPException(400, "Las opciones de divulgación comercial solo aplican a TikTok.")
     try:
         current_performance_clip(body.project, body.clip_file, body.clip_id)
     except HTTPException:
@@ -1007,6 +1028,11 @@ def publish_approved_clip(body: PublishRequest):
             raise HTTPException(
                 400,
                 f"Elige una opción de privacidad disponible para {PUBLISHING_LABELS[platform]}.",
+            )
+        if platform == "tiktok" and body.brand_content_toggle and privacy == "SELF_ONLY":
+            raise HTTPException(
+                400,
+                "TikTok no permite marcar contenido de marca como privado. Elige otra privacidad.",
             )
         accounts[platform] = privacy
 
@@ -1026,6 +1052,12 @@ def publish_approved_clip(body: PublishRequest):
                     or row["title"] != body.title
                     or row["caption"] != body.caption
                     or row["privacy"] != accounts[row["platform"]]
+                    or bool(row["brand_content_toggle"]) != (
+                        body.brand_content_toggle if row["platform"] == "tiktok" else False
+                    )
+                    or bool(row["brand_organic_toggle"]) != (
+                        body.brand_organic_toggle if row["platform"] == "tiktok" else False
+                    )
                     for row in existing
                 )
             ):
@@ -1052,8 +1084,9 @@ def publish_approved_clip(body: PublishRequest):
             conn.execute(
                 """INSERT INTO publishing_jobs
                    (id, request_id, platform, project, clip_file, clip_id, title, caption,
-                    privacy, status, created_at, updated_at)
-                   VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'queued', ?, ?)""",
+                    privacy, status, created_at, updated_at,
+                    brand_content_toggle, brand_organic_toggle)
+                   VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'queued', ?, ?, ?, ?)""",
                 (
                     job_id,
                     body.request_id,
@@ -1066,6 +1099,8 @@ def publish_approved_clip(body: PublishRequest):
                     accounts[platform],
                     now(),
                     now(),
+                    int(body.brand_content_toggle if platform == "tiktok" else False),
+                    int(body.brand_organic_toggle if platform == "tiktok" else False),
                 ),
             )
             created.append(job_id)

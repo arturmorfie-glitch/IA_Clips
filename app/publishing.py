@@ -16,6 +16,7 @@ import requests
 GRAPH_API_VERSION = "v27.0"
 TIKTOK_UPLOAD_HOSTS = frozenset({
     "open-upload.tiktokapis.com",
+    "open-upload.tiktokapis.us",
     "upload.us.tiktokapis.com",
 })
 CALLBACK_BASE_URL = "http://127.0.0.1:8000"
@@ -148,14 +149,35 @@ def authorization_url(provider, credentials, state, challenge):
 
 def _response_json(response):
     try:
+        payload = response.json()
+    except ValueError:
+        payload = None
+    try:
         response.raise_for_status()
     except requests.RequestException as exc:
         status = exc.response.status_code if exc.response is not None else "sin respuesta"
-        raise PublishingError(f"La plataforma rechazó la solicitud ({status}).") from exc
-    try:
-        payload = response.json()
-    except ValueError as exc:
-        raise PublishingError("La plataforma devolvió una respuesta inválida.") from exc
+        detail = ""
+        if isinstance(payload, dict):
+            error = payload.get("error")
+            if isinstance(error, dict):
+                parts = [
+                    str(value)
+                    for value in (error.get("code"), error.get("message"))
+                    if value
+                ]
+                log_id = error.get("log_id") or error.get("logid")
+                if log_id:
+                    parts.append(f"referencia {log_id}")
+                detail = " · ".join(parts)
+            elif error:
+                detail = str(error)
+            detail = detail or payload.get("error_description", "")
+        message = f"La plataforma rechazó la solicitud ({status})"
+        if detail:
+            message += f": {detail}"
+        raise PublishingError(message + ".") from exc
+    if payload is None:
+        raise PublishingError("La plataforma devolvió una respuesta inválida.")
     if not isinstance(payload, dict):
         raise PublishingError("La plataforma devolvió una respuesta inesperada.")
     error = payload.get("error")
@@ -206,7 +228,7 @@ def exchange_code(provider, credentials, code, verifier):
                 "redirect_uri": redirect_uri,
             },
         )
-        data = tokens.get("data", {})
+        data = tokens
         if not data.get("access_token") or not data.get("open_id"):
             raise PublishingError("TikTok no devolvió una cuenta autorizada.")
         headers = {"Authorization": f"Bearer {data['access_token']}"}
@@ -305,7 +327,7 @@ def refresh_tokens(provider, credentials, token):
                     "refresh_token": token["refresh_token"],
                     "grant_type": "refresh_token",
                 },
-            ).get("data", {})
+            )
             token = {
                 **token,
                 **{key: refreshed[key] for key in (
@@ -318,7 +340,14 @@ def refresh_tokens(provider, credentials, token):
     return token
 
 
-def _post_tiktok_video(token, path, title, privacy):
+def _post_tiktok_video(
+    token,
+    path,
+    title,
+    privacy,
+    brand_content_toggle=False,
+    brand_organic_toggle=False,
+):
     size = path.stat().st_size
     if size <= 0:
         raise PublishingError("El archivo de vídeo está vacío.")
@@ -332,7 +361,12 @@ def _post_tiktok_video(token, path, title, privacy):
             "Content-Type": "application/json; charset=UTF-8",
         },
         json={
-            "post_info": {"title": title, "privacy_level": privacy},
+            "post_info": {
+                "title": title,
+                "privacy_level": privacy,
+                "brand_content_toggle": brand_content_toggle,
+                "brand_organic_toggle": brand_organic_toggle,
+            },
             "source_info": {
                 "source": "FILE_UPLOAD",
                 "video_size": size,
@@ -348,12 +382,18 @@ def _post_tiktok_video(token, path, title, privacy):
     if not upload_url or not publish_id:
         raise PublishingError("TikTok no inició la carga del vídeo.")
     upload_target = urlsplit(upload_url)
-    if upload_target.scheme != "https" or upload_target.hostname not in TIKTOK_UPLOAD_HOSTS:
-        raise PublishingError("TikTok devolvió una dirección de carga no válida.")
+    if upload_target.scheme != "https":
+        raise PublishingError("TikTok devolvió una URL de carga que no usa HTTPS.")
+    upload_host = (upload_target.hostname or "").rstrip(".")
+    if upload_host not in TIKTOK_UPLOAD_HOSTS:
+        raise PublishingError(
+            f"TikTok devolvió un host de carga no autorizado ({upload_host or 'ausente'})."
+        )
     with path.open("rb") as video:
         for index in range(chunks):
             start = index * chunk_size
-            payload = video.read(min(chunk_size, size - start))
+            chunk_length = size - start if index == chunks - 1 else chunk_size
+            payload = video.read(chunk_length)
             end = start + len(payload) - 1
             upload_response = requests.put(
                 upload_url,
@@ -405,7 +445,7 @@ def tiktok_chunk_plan(size):
     if size > 5_000_000 and remainder and remainder < 5_000_000:
         chunk_count = max(1, math.ceil(size / chunk_size) - 1)
         chunk_size = math.ceil(size / chunk_count)
-    return chunk_size, math.ceil(size / chunk_size)
+    return chunk_size, size // chunk_size
 
 
 def _post_instagram_reel(credentials, token, path, caption):
@@ -539,7 +579,17 @@ def _post_youtube_video(token, path, title, caption, privacy):
     return video_id
 
 
-def upload_video(provider, credentials, token, path, title, caption, privacy):
+def upload_video(
+    provider,
+    credentials,
+    token,
+    path,
+    title,
+    caption,
+    privacy,
+    brand_content_toggle=False,
+    brand_organic_toggle=False,
+):
     path = Path(path)
     if not path.is_file() or path.suffix.lower() != ".mp4":
         raise PublishingError("El clip MP4 ya no está disponible en la biblioteca.")
@@ -549,7 +599,14 @@ def upload_video(provider, credentials, token, path, title, caption, privacy):
     elif provider == "instagram":
         remote_id = _post_instagram_reel(credentials, token, path, caption)
     elif provider == "tiktok":
-        remote_id = _post_tiktok_video(token, path, caption or title, privacy)
+        remote_id = _post_tiktok_video(
+            token,
+            path,
+            caption or title,
+            privacy,
+            brand_content_toggle,
+            brand_organic_toggle,
+        )
     else:
         raise PublishingError("Plataforma no admitida.")
     return remote_id, token

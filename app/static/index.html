@@ -6,7 +6,7 @@
   <meta name="theme-color" content="#080a10">
   <meta name="description" content="ViralClip Studio convierte tus vídeos en clips verticales listos para publicar.">
   <title>ViralClip Studio</title>
-  <link rel="stylesheet" href="/static/styles.css?v=publishing-center-2">
+  <link rel="stylesheet" href="/static/styles.css?v=publishing-center-3">
 </head>
 <body>
   <aside class="sidebar" aria-label="Navegación principal">
@@ -218,9 +218,20 @@
             <p class="eyebrow">DESTINOS Y PRIVACIDAD</p>
             <div id="publishingDestinations" class="publishing-destination-list"></div>
           </div>
+          <section class="publishing-commercial" id="publishingCommercial" hidden>
+            <label class="publishing-commercial-toggle">
+              <input id="publishingCommercialDisclosure" type="checkbox">
+              <span>Este contenido promociona una marca, producto, servicio o negocio.</span>
+            </label>
+            <div class="publishing-commercial-options" id="publishingCommercialOptions" hidden>
+              <label><input id="publishingOwnBrand" type="checkbox"> Mi marca o negocio</label>
+              <label><input id="publishingThirdPartyBrand" type="checkbox"> Una marca de terceros o patrocinio</label>
+            </div>
+            <small id="publishingCommercialHint">Si activas la divulgación, selecciona al menos una opción.</small>
+          </section>
           <label class="publishing-confirm">
             <input id="publishingConsent" type="checkbox" required>
-            <span>Confirmo que revisé el clip y autorizo subirlo a las cuentas y con la privacidad seleccionadas.</span>
+            <span id="publishingConsentText">Confirmo que revisé el clip y autorizo subirlo a las cuentas y con la privacidad seleccionadas.</span>
           </label>
           <button class="generate-button publishing-submit" id="publishButton" type="submit" disabled>
             <span>Revisar y publicar</span><span class="arrow" aria-hidden="true">↗</span>
@@ -324,6 +335,6 @@
   </main>
 
   <div class="toast" id="toast" role="status" aria-live="polite"></div>
-  <script src="/static/app.js?v=publishing-center-1"></script>
+  <script src="/static/app.js?v=publishing-center-2"></script>
 </body>
 </html>
