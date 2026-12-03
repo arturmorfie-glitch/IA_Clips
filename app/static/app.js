@@ -346,6 +346,7 @@ const providerCredentialFields = {
   instagram: [
     ["app_id", "App ID de Meta", "text"],
     ["app_secret", "App secret de Meta", "password"],
+    ["login_config_id", "Configuration ID de Facebook Login for Business", "text"],
     ["graph_api_version", "Versión Graph API", "text"],
   ],
   tiktok: [
@@ -405,7 +406,9 @@ function renderPublishingProviders(providers) {
       details.append(publishingElement(
         "small",
         "provider-callback",
-        `Registra este callback en el portal de desarrolladores: ${provider.callback_url}`
+        provider.platform === "instagram" && provider.callback_url.startsWith("http://")
+          ? "Instagram requiere HTTPS. Configura primero el túnel seguro para mostrar aquí el callback correcto."
+          : `Registra este callback en el portal de desarrolladores: ${provider.callback_url}`
       ));
       details.addEventListener("toggle", () => {
         details.querySelectorAll("input").forEach(input => {
@@ -428,7 +431,9 @@ function renderPublishingProviders(providers) {
       credentialForm.append(publishingElement(
         "small",
         "provider-callback",
-        `Registra este callback en el portal de desarrolladores: ${provider.callback_url}`
+        provider.platform === "instagram" && provider.callback_url.startsWith("http://")
+          ? "Instagram requiere HTTPS. Configura primero el túnel seguro para mostrar aquí el callback correcto."
+          : `Registra este callback en el portal de desarrolladores: ${provider.callback_url}`
       ));
     }
     const actions = publishingElement("div", "provider-actions");
@@ -455,11 +460,11 @@ function renderPublishingProviders(providers) {
         "provider-guidance",
         "TikTok puede limitar a privado las publicaciones de aplicaciones que aún no han pasado su auditoría."
       ));
-    } else if (provider.platform === "instagram" && !provider.connected) {
+    } else if (provider.platform === "instagram") {
       card.append(publishingElement(
         "small",
         "provider-guidance",
-        "Se requiere una cuenta profesional de Instagram vinculada a una página de Facebook."
+        "Facebook Login for Business requiere una cuenta profesional vinculada a una Página de Facebook, acceso a las tareas de esa Página y un túnel HTTPS protegido."
       ));
     }
     container.append(card);

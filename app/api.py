@@ -1,9 +1,13 @@
+import base64
 import csv
 import hashlib
+import hmac
 import io
 import json
 import math
+import os
 import re
+import secrets
 import shutil
 import sqlite3
 import threading
@@ -14,11 +18,11 @@ from contextlib import contextmanager
 from datetime import date, datetime
 from pathlib import Path, PurePosixPath
 from typing import Literal
-from urllib.parse import quote
+from urllib.parse import quote, urlsplit
 
 import requests
 import torch
-from fastapi import FastAPI, File, Form, HTTPException, UploadFile
+from fastapi import FastAPI, File, Form, HTTPException, Query, Request, UploadFile
 from fastapi.staticfiles import StaticFiles
 from fastapi.responses import FileResponse, RedirectResponse, Response
 from pydantic import BaseModel, Field, ValidationError
@@ -47,8 +51,11 @@ from hardware import (
 from pipeline import process
 from publishing import (
     GRAPH_API_VERSION,
+    META_WEBHOOK_TOKEN_ENV,
     PROVIDERS,
     PublishingError,
+    PUBLIC_BASE_URL_ENV,
+    TUNNEL_PASSWORD_ENV,
     authorization_url,
     callback_url,
     exchange_code,
@@ -57,6 +64,15 @@ from publishing import (
     unprotect_json,
     upload_video,
 )
+
+
+def valid_meta_webhook_signature(signature, body, app_secret):
+    expected_signature = "sha256=" + hmac.new(
+        app_secret.encode("utf-8"),
+        body,
+        hashlib.sha256,
+    ).hexdigest()
+    return secrets.compare_digest(signature, expected_signature)
 
 ROOT = DIRS["Exports"].parent
 DB = ROOT / "Logs" / "viralclip.db"
@@ -69,6 +85,48 @@ worker_running = False
 publishing_queue: list[str] = []
 publishing_queue_lock = threading.Lock()
 publishing_worker_running = False
+
+
+def valid_tunnel_auth(header, password):
+    if not isinstance(header, str) or not header.startswith("Basic "):
+        return False
+    try:
+        decoded = base64.b64decode(header[6:], validate=True).decode("utf-8")
+    except (ValueError, UnicodeDecodeError):
+        return False
+    username, separator, supplied_password = decoded.partition(":")
+    return (
+        bool(separator)
+        and username == "viralclip"
+        and secrets.compare_digest(supplied_password, password)
+    )
+
+
+@app.middleware("http")
+async def protect_public_tunnel(request: Request, call_next):
+    host = urlsplit("//" + request.headers.get("host", "")).hostname
+    local_host = host in {"127.0.0.1", "localhost", "::1"}
+    tunnel_configured = bool(os.environ.get(PUBLIC_BASE_URL_ENV, "").strip())
+    if local_host and not tunnel_configured:
+        return await call_next(request)
+    if request.url.path in {
+        "/api/publishing/oauth/instagram/callback",
+        "/api/publishing/instagram/webhook",
+    }:
+        return await call_next(request)
+    password = os.environ.get(TUNNEL_PASSWORD_ENV, "").strip()
+    if not password:
+        return Response(
+            "ViralClip rechazó el acceso público: configura la protección del túnel.",
+            status_code=503,
+        )
+    if not valid_tunnel_auth(request.headers.get("authorization"), password):
+        return Response(
+            "Autenticación requerida.",
+            status_code=401,
+            headers={"WWW-Authenticate": 'Basic realm="ViralClip local tunnel"'},
+        )
+    return await call_next(request)
 
 
 def now():
@@ -661,6 +719,7 @@ class PublishingConfigRequest(BaseModel):
     app_id: str | None = Field(default=None, max_length=512)
     client_secret: str | None = Field(default=None, max_length=2048)
     app_secret: str | None = Field(default=None, max_length=2048)
+    login_config_id: str | None = Field(default=None, max_length=512)
     graph_api_version: str = Field(default=GRAPH_API_VERSION, pattern=r"^v\d+\.\d+$")
 
 
@@ -780,6 +839,7 @@ def save_publishing_config(platform: str, body: PublishingConfigRequest):
         credentials = {
             "app_id": values["app_id"],
             "app_secret": values["app_secret"],
+            "login_config_id": values["login_config_id"],
             "graph_api_version": values["graph_api_version"],
         }
     if any(not isinstance(value, str) or not value.strip() for value in credentials.values()):
@@ -821,6 +881,10 @@ def start_publishing_oauth(platform: str):
     if credentials is None:
         raise HTTPException(409, "Primero guarda las credenciales de desarrollador de esta plataforma.")
     state, verifier, challenge = make_oauth_state(platform)
+    try:
+        target = authorization_url(platform, credentials, state, challenge)
+    except PublishingError as exc:
+        raise HTTPException(400, str(exc)) from exc
     with db() as conn:
         conn.execute(
             "DELETE FROM publishing_oauth_states WHERE created_at < ?",
@@ -830,10 +894,6 @@ def start_publishing_oauth(platform: str):
             "INSERT INTO publishing_oauth_states(state, platform, verifier, created_at) VALUES (?, ?, ?, ?)",
             (state, platform, protect_json({"verifier": verifier}), int(time.time())),
         )
-    try:
-        target = authorization_url(platform, credentials, state, challenge)
-    except PublishingError as exc:
-        raise HTTPException(400, str(exc)) from exc
     return RedirectResponse(target, status_code=302)
 
 
@@ -905,6 +965,37 @@ def complete_publishing_oauth(
         f"/?publishing_connected={quote(platform)}",
         status_code=303,
     )
+
+
+@app.get("/api/publishing/instagram/webhook")
+def verify_instagram_webhook(
+    mode: str | None = Query(default=None, alias="hub.mode"),
+    verify_token: str | None = Query(default=None, alias="hub.verify_token"),
+    challenge: str | None = Query(default=None, alias="hub.challenge"),
+):
+    expected_token = os.environ.get(META_WEBHOOK_TOKEN_ENV, "").strip()
+    if not expected_token:
+        raise HTTPException(503, "Configura el token de verificación del webhook de Meta.")
+    if (
+        mode != "subscribe"
+        or not challenge
+        or not isinstance(verify_token, str)
+        or not secrets.compare_digest(verify_token, expected_token)
+    ):
+        raise HTTPException(403, "Verificación del webhook de Meta rechazada.")
+    return Response(content=challenge, media_type="text/plain")
+
+
+@app.post("/api/publishing/instagram/webhook")
+async def receive_instagram_webhook(request: Request):
+    credentials = publishing_credentials("instagram")
+    if credentials is None or not credentials.get("app_secret"):
+        raise HTTPException(503, "Configura primero la aplicación de Meta en ViralClip.")
+    signature = request.headers.get("x-hub-signature-256", "")
+    body = await request.body()
+    if not valid_meta_webhook_signature(signature, body, credentials["app_secret"]):
+        raise HTTPException(403, "Firma del webhook de Meta no válida.")
+    return {"received": True}
 
 
 def publishing_worker():

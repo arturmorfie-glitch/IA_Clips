@@ -1,4 +1,7 @@
+import asyncio
+import base64
 import hashlib
+import hmac
 import json
 import os
 import sqlite3
@@ -61,6 +64,139 @@ class OAuthAndStorageTests(unittest.TestCase):
 
         self.assertEqual(challenge, hashlib.sha256(verifier.encode("ascii")).hexdigest())
         self.assertIn("code_challenge_method=S256", url)
+
+    def test_instagram_authorization_uses_facebook_login_business_configuration(self):
+        with patch.dict(os.environ, {
+            "VIRALCLIP_PUBLIC_BASE_URL": "https://tunnel.example",
+            "VIRALCLIP_ACCESS_PASSWORD": "safe-test-password",
+            "VIRALCLIP_META_WEBHOOK_VERIFY_TOKEN": "safe-webhook-token",
+        }):
+            url = publishing.authorization_url(
+                "instagram",
+                {
+                    "app_id": "meta-app-id",
+                    "login_config_id": "business-config",
+                    "graph_api_version": "v27.0",
+                },
+                "oauth-state",
+                "unused-challenge",
+            )
+
+        self.assertIn("config_id=business-config", url)
+        self.assertIn("response_type=code", url)
+        self.assertIn("redirect_uri=https%3A%2F%2Ftunnel.example", url)
+        self.assertNotIn("scope=", url)
+
+    def test_instagram_authorization_requires_business_login_configuration_and_tunnel(self):
+        with self.assertRaisesRegex(
+            publishing.PublishingError,
+            "ID de Facebook Login for Business",
+        ):
+            publishing.authorization_url(
+                "instagram",
+                {"app_id": "meta-app-id", "graph_api_version": "v27.0"},
+                "oauth-state",
+                "unused-challenge",
+            )
+
+        with patch.dict(os.environ, {"VIRALCLIP_PUBLIC_BASE_URL": ""}):
+            with self.assertRaisesRegex(
+                publishing.PublishingError,
+                "VIRALCLIP_PUBLIC_BASE_URL",
+            ):
+                publishing.authorization_url(
+                    "instagram",
+                    {
+                        "app_id": "meta-app-id",
+                        "login_config_id": "business-config",
+                        "graph_api_version": "v27.0",
+                    },
+                    "oauth-state",
+                    "unused-challenge",
+                )
+
+    def test_instagram_facebook_login_exchange_uses_linked_page_token(self):
+        short_lived_response = response({"access_token": "short-user-token"})
+        long_lived_response = response({"access_token": "long-user-token"})
+        pages_response = response({
+            "data": [{
+                "id": "page-123",
+                "name": "Creator Page",
+                "access_token": "page-access-token",
+                "instagram_business_account": {
+                    "id": "instagram-123",
+                    "username": "creator-account",
+                },
+            }]
+        })
+        with patch.dict(os.environ, {"VIRALCLIP_PUBLIC_BASE_URL": "https://tunnel.example"}), patch.object(
+            publishing,
+            "_post_token",
+            return_value=short_lived_response.json.return_value,
+        ) as post_token, patch.object(
+            publishing.requests,
+            "get",
+            side_effect=[long_lived_response, pages_response],
+        ) as get:
+            account = publishing.exchange_code(
+                "instagram",
+                {
+                    "app_id": "meta-app-id",
+                    "app_secret": "meta-app-secret",
+                    "graph_api_version": "v27.0",
+                },
+                "authorization-code",
+                "unused-verifier",
+            )
+
+        self.assertEqual(account["access_token"], "page-access-token")
+        self.assertEqual(account["account_id"], "instagram-123")
+        self.assertEqual(account["username"], "creator-account")
+        self.assertEqual(account["privacy_options"], ["PUBLIC"])
+        self.assertEqual(account["expires_at"], 0)
+        self.assertEqual(
+            post_token.call_args.args[1]["redirect_uri"],
+            "https://tunnel.example/api/publishing/oauth/instagram/callback",
+        )
+        self.assertEqual(
+            get.call_args_list[0].kwargs["params"]["grant_type"],
+            "fb_exchange_token",
+        )
+        self.assertEqual(
+            get.call_args_list[1].kwargs["params"]["fields"],
+            "id,name,access_token,instagram_business_account{id,username}",
+        )
+
+    def test_instagram_facebook_login_exchange_rejects_pages_without_linked_account(self):
+        with patch.object(
+            publishing,
+            "_post_token",
+            return_value={"access_token": "short-user-token"},
+        ), patch.object(
+            publishing.requests,
+            "get",
+            side_effect=[
+                response({"access_token": "long-user-token"}),
+                response({"data": [{"id": "page-123"}]}),
+            ],
+        ):
+            with self.assertRaisesRegex(
+                publishing.PublishingError,
+                "vinculada a una Página",
+            ):
+                publishing.exchange_code(
+                    "instagram",
+                    {"app_id": "meta-app-id", "app_secret": "meta-app-secret"},
+                    "authorization-code",
+                    "unused-verifier",
+                )
+
+    def test_instagram_callback_uses_public_https_base_url(self):
+        with patch.dict(os.environ, {"VIRALCLIP_PUBLIC_BASE_URL": "https://tunnel.example/"}):
+            self.assertEqual(
+                publishing.callback_url("instagram"),
+                "https://tunnel.example/api/publishing/oauth/instagram/callback",
+            )
 
     def test_platform_http_errors_include_safe_api_error_details(self):
         failed_response = response({
@@ -467,6 +603,157 @@ class ExplicitApprovalTests(unittest.TestCase):
 
         self.assertEqual(raised.exception.status_code, 400)
         self.assertIn("solo aplican a TikTok", raised.exception.detail)
+
+    def test_instagram_config_requires_business_login_configuration(self):
+        body = api.PublishingConfigRequest(
+            app_id="meta-app-id",
+            app_secret="meta-app-secret",
+            graph_api_version="v27.0",
+        )
+
+        with self.assertRaises(HTTPException) as raised:
+            api.save_publishing_config("instagram", body)
+
+        self.assertEqual(raised.exception.status_code, 400)
+        self.assertIn("credenciales", raised.exception.detail.lower())
+
+    def test_public_tunnel_auth_requires_expected_basic_credentials(self):
+        good_header = "Basic " + base64.b64encode(
+            b"viralclip:test-password"
+        ).decode("ascii")
+        wrong_user = "Basic " + base64.b64encode(
+            b"someone:test-password"
+        ).decode("ascii")
+
+        self.assertTrue(api.valid_tunnel_auth(good_header, "test-password"))
+        self.assertFalse(api.valid_tunnel_auth(wrong_user, "test-password"))
+        self.assertFalse(api.valid_tunnel_auth("Basic not-base64", "test-password"))
+
+    def test_public_tunnel_middleware_protects_site_but_exempts_oauth_and_webhook(self):
+        authorization = "Basic " + base64.b64encode(
+            b"viralclip:test-password"
+        ).decode("ascii")
+
+        async def invoke(path, auth_header=None):
+            headers = [(b"host", b"tunnel.example")]
+            if auth_header:
+                headers.append((b"authorization", auth_header.encode("ascii")))
+            request = api.Request({
+                "type": "http",
+                "http_version": "1.1",
+                "method": "GET",
+                "scheme": "https",
+                "path": path,
+                "raw_path": path.encode("ascii"),
+                "query_string": b"",
+                "headers": headers,
+                "client": ("127.0.0.1", 12345),
+                "server": ("tunnel.example", 443),
+            })
+
+            async def call_next(_request):
+                return api.Response("ok", status_code=204)
+
+            return await api.protect_public_tunnel(request, call_next)
+
+        with patch.dict(os.environ, {
+            "VIRALCLIP_PUBLIC_BASE_URL": "https://tunnel.example",
+            "VIRALCLIP_ACCESS_PASSWORD": "test-password",
+        }):
+            self.assertEqual(asyncio.run(invoke("/")).status_code, 401)
+            self.assertEqual(asyncio.run(invoke("/", authorization)).status_code, 204)
+            self.assertEqual(
+                asyncio.run(invoke("/api/publishing/oauth/instagram/callback")).status_code,
+                204,
+            )
+            self.assertEqual(
+                asyncio.run(invoke("/api/publishing/instagram/webhook")).status_code,
+                204,
+            )
+
+    def test_meta_webhook_verification_checks_token_and_returns_challenge(self):
+        with patch.dict(os.environ, {"VIRALCLIP_META_WEBHOOK_VERIFY_TOKEN": "expected-token"}):
+            result = api.verify_instagram_webhook(
+                mode="subscribe",
+                verify_token="expected-token",
+                challenge="challenge-value",
+            )
+            self.assertEqual(result.body, b"challenge-value")
+
+            with self.assertRaises(HTTPException) as raised:
+                api.verify_instagram_webhook(
+                    mode="subscribe",
+                    verify_token="wrong-token",
+                    challenge="challenge-value",
+                )
+        self.assertEqual(raised.exception.status_code, 403)
+
+    def test_meta_webhook_signature_is_bound_to_body_and_app_secret(self):
+        body = b'{"object":"instagram"}'
+        signature = "sha256=" + hmac.new(
+            b"meta-app-secret",
+            body,
+            hashlib.sha256,
+        ).hexdigest()
+
+        self.assertTrue(api.valid_meta_webhook_signature(
+            signature,
+            body,
+            "meta-app-secret",
+        ))
+        self.assertFalse(api.valid_meta_webhook_signature(
+            signature,
+            b'{"object":"changed"}',
+            "meta-app-secret",
+        ))
+
+    def test_meta_webhook_post_accepts_only_valid_meta_signature(self):
+        body = b'{"object":"instagram"}'
+        signature = "sha256=" + hmac.new(
+            b"meta-app-secret",
+            body,
+            hashlib.sha256,
+        ).hexdigest()
+
+        def make_request(request_body, header):
+            async def receive():
+                return {
+                    "type": "http.request",
+                    "body": request_body,
+                    "more_body": False,
+                }
+
+            return api.Request(
+                {
+                    "type": "http",
+                    "http_version": "1.1",
+                    "method": "POST",
+                    "scheme": "https",
+                    "path": "/api/publishing/instagram/webhook",
+                    "raw_path": b"/api/publishing/instagram/webhook",
+                    "query_string": b"",
+                    "headers": [(b"x-hub-signature-256", header.encode("ascii"))],
+                    "client": ("127.0.0.1", 12345),
+                    "server": ("tunnel.example", 443),
+                },
+                receive=receive,
+            )
+
+        with patch.object(
+            api,
+            "publishing_credentials",
+            return_value={"app_secret": "meta-app-secret"},
+        ):
+            result = asyncio.run(api.receive_instagram_webhook(
+                make_request(body, signature)
+            ))
+            self.assertTrue(result["received"])
+
+            with self.assertRaises(HTTPException) as raised:
+                asyncio.run(api.receive_instagram_webhook(
+                    make_request(body, "sha256=invalid")
+                ))
+        self.assertEqual(raised.exception.status_code, 403)
 
     def test_tiktok_brand_content_cannot_be_submitted_as_private(self):
         with api.db() as conn:

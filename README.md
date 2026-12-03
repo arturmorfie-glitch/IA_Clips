@@ -111,13 +111,40 @@ Cuando una señal muestra una diferencia de retención de al menos cinco puntos,
 
 El panel **Rendimiento → Centro de publicación** permite conectar cuentas mediante OAuth, elegir un clip, revisar su título y descripción, seleccionar destinos y privacidad y autorizar cada subida explícitamente. No hay publicación automática ni programación. La cola conserva el estado local y evita iniciar dos subidas simultáneas del mismo clip al mismo destino. Si se interrumpe una subida, revisa la cuenta en la plataforma antes de volver a intentarlo para no duplicar una publicación que la plataforma quizá ya recibió.
 
-Antes de conectar una cuenta, crea una aplicación en el portal de desarrolladores de cada plataforma y guarda sus credenciales en el panel. Registra como callback OAuth la URL exacta mostrada allí (`http://127.0.0.1:8000/api/publishing/oauth/<plataforma>/callback`). No compartas los secretos de desarrollador ni tokens. ViralClip los protege localmente con Windows DPAPI y no los devuelve a la interfaz.
+Antes de conectar una cuenta, crea una aplicación en el portal de desarrolladores de cada plataforma y guarda sus credenciales en el panel. Para YouTube y TikTok registra el callback local exacto mostrado allí. Para Instagram, configura el túnel HTTPS y registra el callback público descrito abajo. No compartas los secretos de desarrollador ni tokens. ViralClip los protege localmente con Windows DPAPI y no los devuelve a la interfaz.
 
 - **YouTube Shorts:** configura un cliente OAuth de Google con el permiso `youtube.upload`. ViralClip sube el MP4 con la privacidad que selecciones; YouTube determina si corresponde clasificarlo como Short.
-- **Instagram Reels:** se requiere una cuenta profesional vinculada a una página de Facebook y permisos de publicación aprobados por Meta. La API puede exigir revisión de la aplicación para cuentas que no sean de prueba/desarrollo.
+- **Instagram Reels:** ViralClip usa Instagram API con **Facebook Login for Business** y carga reanudable. La cuenta profesional debe estar vinculada a una Página de Facebook y el usuario que autoriza debe tener tareas suficientes sobre esa Página. Crea una configuración de Facebook Login for Business que solicite únicamente `instagram_basic`, `instagram_content_publish` y `pages_show_list`; no agregues permisos de mensajes, comentarios ni anuncios. Guarda el Configuration ID junto al App ID y App Secret. El flujo obtiene la cuenta profesional desde la Página y publica usando su token de Página. Si cambias la configuración, desconecta y vuelve a autorizar Instagram. Standard Access sirve para cuentas que posees o gestionas; para cuentas de terceros se necesita Advanced Access y App Review.
 - **TikTok:** registra la plataforma **Desktop** en Login Kit y el callback local exacto. Añade Content Posting API y solicita `video.publish`. ViralClip usa el PKCE con SHA-256 hexadecimal requerido por Login Kit Desktop. Selecciona manualmente una privacidad ofrecida por la cuenta; si el contenido promociona tu negocio o una marca, indícalo en la divulgación comercial antes de publicar. Los clientes no auditados solo pueden publicar con visibilidad `SELF_ONLY`; la auditoría de TikTok es necesaria para quitar esa restricción.
 
 Las plataformas pueden revisar o rechazar aplicaciones y limitar permisos, formatos, cuotas o visibilidad. El botón de autorización solo funciona cuando la aplicación de desarrollador está configurada y aprobada para el flujo correspondiente. Al confirmar una publicación, el clip y sus metadatos salen de este equipo y se envían a la plataforma seleccionada.
+
+#### Prueba temporal de Instagram con HTTPS
+
+Facebook Login for Business necesita una URL pública HTTPS para el callback. Para una prueba temporal puedes usar Cloudflare Quick Tunnel; el hostname aleatorio es temporal y puede cambiar cada vez que reinicies el túnel. Mantén ViralClip actualizado y no publiques el hostname hasta que el túnel y la contraseña de acceso estén configurados.
+
+1. En una terminal, inicia el túnel hacia el servidor local:
+
+   ```powershell
+   cloudflared tunnel --url http://127.0.0.1:8000
+   ```
+
+2. Copia el hostname `https://...trycloudflare.com` que imprime `cloudflared`. En otra terminal, define las variables antes de iniciar `run_ui.bat`:
+
+   ```powershell
+   $env:VIRALCLIP_PUBLIC_BASE_URL = "https://<hostname-actual>.trycloudflare.com"
+   $env:VIRALCLIP_ACCESS_PASSWORD = "<contraseña-larga-generada-localmente>"
+   $env:VIRALCLIP_META_WEBHOOK_VERIFY_TOKEN = "<token-distinto-generado-localmente>"
+   .\run_ui.bat
+   ```
+
+   Genera los dos valores secretos localmente, por ejemplo con `python -c "import secrets; print(secrets.token_urlsafe(32))"`. No los pegues en chats, capturas ni repositorios. El usuario para el diálogo de autenticación Basic de ViralClip es `viralclip`; usa como contraseña el valor de `VIRALCLIP_ACCESS_PASSWORD`.
+
+3. En Meta configura Facebook Login for Business y registra `https://<hostname-actual>.trycloudflare.com/api/publishing/oauth/instagram/callback` como URI de redirección válida. En ViralClip, guarda el App ID, App Secret y Configuration ID de Facebook Login for Business.
+4. Si configuras webhooks de Instagram, usa `https://<hostname-actual>.trycloudflare.com/api/publishing/instagram/webhook` y el valor local de `VIRALCLIP_META_WEBHOOK_VERIFY_TOKEN` para la verificación. El endpoint rechaza firmas inválidas y no almacena los eventos.
+5. Abre ViralClip por la URL HTTPS del túnel; el navegador pedirá autenticación. No cierres las dos terminales durante la prueba. Si cambia el hostname, actualiza la variable local, el callback y el webhook en Meta.
+
+La autenticación Basic protege el sitio público y sus API; solo se dejan sin ese desafío el callback OAuth (protegido por estado de un solo uso) y el webhook (protegido por token de verificación y firma HMAC de Meta). No configures un túnel sin contraseña. Quick Tunnel sirve para pruebas, no como despliegue permanente; para uso continuo utiliza un dominio y un túnel administrado por ti.
 
 ## Requisitos
 

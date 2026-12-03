@@ -14,6 +14,9 @@ import requests
 
 
 GRAPH_API_VERSION = "v27.0"
+PUBLIC_BASE_URL_ENV = "VIRALCLIP_PUBLIC_BASE_URL"
+TUNNEL_PASSWORD_ENV = "VIRALCLIP_ACCESS_PASSWORD"
+META_WEBHOOK_TOKEN_ENV = "VIRALCLIP_META_WEBHOOK_VERIFY_TOKEN"
 TIKTOK_UPLOAD_HOSTS = frozenset({
     "open-upload.tiktokapis.com",
     "open-upload.tiktokapis.us",
@@ -99,7 +102,30 @@ def make_oauth_state(provider=None):
 
 
 def callback_url(provider):
-    return f"{CALLBACK_BASE_URL}/api/publishing/oauth/{provider}/callback"
+    base_url = CALLBACK_BASE_URL
+    if provider == "instagram":
+        base_url = instagram_public_base_url() or CALLBACK_BASE_URL
+    return f"{base_url}/api/publishing/oauth/{provider}/callback"
+
+
+def instagram_public_base_url():
+    base_url = os.environ.get(PUBLIC_BASE_URL_ENV, "").strip().rstrip("/")
+    if not base_url:
+        return None
+    parsed = urlsplit(base_url)
+    if (
+        parsed.scheme != "https"
+        or not parsed.netloc
+        or parsed.username
+        or parsed.password
+        or parsed.path not in ("", "/")
+        or parsed.query
+        or parsed.fragment
+    ):
+        raise PublishingError(
+            f"{PUBLIC_BASE_URL_ENV} debe ser el origen HTTPS público del túnel, sin ruta."
+        )
+    return base_url
 
 
 def authorization_url(provider, credentials, state, challenge):
@@ -130,15 +156,31 @@ def authorization_url(provider, credentials, state, challenge):
         return "https://www.tiktok.com/v2/auth/authorize/?" + urlencode(params)
     if provider == "instagram":
         version = credentials.get("graph_api_version", GRAPH_API_VERSION)
+        config_id = credentials.get("login_config_id")
+        if not config_id:
+            raise PublishingError(
+                "Configura el ID de Facebook Login for Business de Meta antes de autorizar Instagram."
+            )
+        if not instagram_public_base_url():
+            raise PublishingError(
+                f"Configura {PUBLIC_BASE_URL_ENV} con la URL HTTPS del túnel antes de autorizar Instagram."
+            )
+        if not os.environ.get(TUNNEL_PASSWORD_ENV, "").strip():
+            raise PublishingError(
+                f"Configura {TUNNEL_PASSWORD_ENV} para proteger ViralClip antes de abrir el túnel."
+            )
+        if not os.environ.get(META_WEBHOOK_TOKEN_ENV, "").strip():
+            raise PublishingError(
+                f"Configura {META_WEBHOOK_TOKEN_ENV} antes de autorizar Instagram."
+            )
         params = {
             "client_id": credentials["app_id"],
             "redirect_uri": redirect_uri,
             "response_type": "code",
-            "scope": (
-                "instagram_basic,instagram_content_publish,"
-                "pages_show_list,pages_read_engagement"
-            ),
+            "config_id": config_id,
             "state": state,
+            "display": "popup",
+            "prompt": "login",
         }
         return (
             f"https://www.facebook.com/{version}/dialog/oauth?"
@@ -248,8 +290,9 @@ def exchange_code(provider, credentials, code, verifier):
 
     if provider == "instagram":
         version = credentials.get("graph_api_version", GRAPH_API_VERSION)
+        token_url = f"https://graph.facebook.com/{version}/oauth/access_token"
         short_lived = _post_token(
-            f"https://graph.facebook.com/{version}/oauth/access_token",
+            token_url,
             {
                 "client_id": credentials["app_id"],
                 "client_secret": credentials["app_secret"],
@@ -257,8 +300,10 @@ def exchange_code(provider, credentials, code, verifier):
                 "code": code,
             },
         )
+        if not short_lived.get("access_token"):
+            raise PublishingError("Meta no devolvió un token de usuario.")
         long_lived = _response_json(requests.get(
-            f"https://graph.facebook.com/{version}/oauth/access_token",
+            token_url,
             params={
                 "grant_type": "fb_exchange_token",
                 "client_id": credentials["app_id"],
@@ -267,7 +312,7 @@ def exchange_code(provider, credentials, code, verifier):
             },
             timeout=REQUEST_TIMEOUT,
         ))
-        user_token = long_lived.get("access_token", short_lived["access_token"])
+        user_token = long_lived.get("access_token") or short_lived["access_token"]
         pages_response = requests.get(
             f"https://graph.facebook.com/{version}/me/accounts",
             params={
@@ -280,20 +325,27 @@ def exchange_code(provider, credentials, code, verifier):
         accounts = [
             (page, page["instagram_business_account"])
             for page in pages
-            if isinstance(page, dict) and isinstance(page.get("instagram_business_account"), dict)
+            if isinstance(page, dict)
+            and isinstance(page.get("instagram_business_account"), dict)
         ]
         if not accounts:
             raise PublishingError(
-                "No se encontró una cuenta profesional de Instagram vinculada a una página autorizada."
+                "No se encontró una cuenta profesional de Instagram vinculada a una Página de Facebook autorizada."
             )
         if len(accounts) > 1:
             raise PublishingError(
-                "Hay varias cuentas profesionales vinculadas. Deja una sola vinculada y vuelve a conectar."
+                "Hay varias cuentas profesionales vinculadas a Páginas autorizadas. Deja solo la cuenta que deseas conectar y vuelve a autorizar."
             )
         page, account = accounts[0]
+        page_token = page.get("access_token")
+        account_id = account.get("id")
+        if not page_token or not account_id:
+            raise PublishingError(
+                "Meta no devolvió el token de la Página o el identificador de Instagram."
+            )
         return {
-            "access_token": page["access_token"],
-            "account_id": account["id"],
+            "access_token": page_token,
+            "account_id": account_id,
             "username": account.get("username") or page.get("name") or "Instagram",
             "privacy_options": ["PUBLIC"],
             "expires_at": 0,
