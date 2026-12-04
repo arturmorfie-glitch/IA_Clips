@@ -280,3 +280,32 @@ def performance_summary(records):
         "learning_signals": list(learning_prior),
         "insight_note": insight_note,
     }
+
+
+def editorial_learning_prior(reviews):
+    """Use reviewed candidates, not platform views, as a weak preference signal."""
+    if len(reviews) < 3:
+        return {}
+    labels = []
+    for analysis, decisions in reviews:
+        by_id = {item["candidate_id"]: item["approved"] for item in decisions["feedback"]}
+        labels.extend(
+            (candidate, by_id[candidate["candidate_id"]])
+            for candidate in analysis["candidates"] if candidate["candidate_id"] in by_id
+        )
+    prior = {}
+    for signal in SIGNAL_LABELS:
+        samples = [(candidate[signal], accepted) for candidate, accepted in labels
+                   if type(candidate.get(signal)) in (float, int) and math.isfinite(candidate[signal])]
+        if len(samples) < 12:
+            continue
+        midpoint = median(value for value, _ in samples)
+        high = [accepted for value, accepted in samples if value > midpoint]
+        low = [accepted for value, accepted in samples if value <= midpoint]
+        if min(len(high), len(low)) < 4:
+            continue
+        effect = sum(high) / len(high) - sum(low) / len(low)
+        if abs(effect) >= 0.25:
+            prior[signal] = {"median_score": midpoint, "direction": 1 if effect > 0 else -1,
+                             "strength": min(abs(effect), 1) / len(SIGNAL_LABELS)}
+    return prior

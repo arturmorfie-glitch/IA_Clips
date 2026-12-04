@@ -23,23 +23,25 @@ if /I "%~1"=="--auto-gpu" (
   exit /b 2
 )
 
-"%ROOT%venv\Scripts\python.exe" -c "import socket,sys;s=socket.socket();r=s.connect_ex(('127.0.0.1',8000));s.close();sys.exit(0 if r==0 else 1)"
-if not errorlevel 1 (
-  echo Ya hay un servicio escuchando en 127.0.0.1:8000.
-  echo Abre http://127.0.0.1:8000 o detén ese proceso antes de iniciar otro.
+if not defined VF_PYTHON (
+  set "VF_PYTHON=%ROOT%venv\Scripts\python.exe"
+  if not exist "%ROOT%venv\Scripts\python.exe" (
+    for /f "tokens=1,*" %%A in ('git -C "%ROOT%." worktree list --porcelain 2^>nul') do (
+      if "%%A"=="worktree" if exist "%%B/venv/Scripts/python.exe" (
+        set "VF_PYTHON=%%B/venv/Scripts/python.exe"
+        if not defined VF_YOLO_MODELS if exist "%%B/app/yolo11n.pt" set "VF_YOLO_MODELS=%%B/app"
+        if not defined HF_HOME if exist "%%B/Models/hf/hub" set "HF_HOME=%%B/Models/hf"
+        goto python_ready
+      )
+    )
+  )
+)
+
+:python_ready
+if not exist "%VF_PYTHON%" (
+  echo No se encontro el entorno virtual. Crea venv o define VF_PYTHON con la ruta a python.exe.
   exit /b 1
 )
 
-cd /d "%ROOT%app"
-if "%VF_CPU_ONLY%"=="0" (
-  echo Iniciando modo GPU automatico. Si vuelve a fallar el controlador, deten el proceso.
-) else if "%VF_OLLAMA_GPU%"=="1" (
-  echo Iniciando Whisper, Ollama y NVENC en etapas GPU protegidas; YOLO seguira en CPU.
-) else if "%VF_WHISPER_GPU%"=="1" (
-  echo Iniciando Whisper en GPU con proteccion; Ollama y render seguiran en CPU.
-) else (
-  echo Iniciando ViralClip en modo CPU-only seguro...
-)
-start "" http://127.0.0.1:8000
-"%ROOT%venv\Scripts\python.exe" -m uvicorn api:app --host 127.0.0.1 --port 8000
-endlocal
+"%VF_PYTHON%" -B "%ROOT%launch_ui.py" --console
+exit /b %errorlevel%

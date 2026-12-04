@@ -1,4 +1,5 @@
 @echo off
-cd /d C:\viralclip\app
-call C:\viralclip\venv\Scripts\activate.bat
-python pipeline.py %*
+setlocal
+set "ROOT=%~dp0"
+cd /d "%ROOT%app"
+"%ROOT%venv\Scripts\python.exe" pipeline.py %*

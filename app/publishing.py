@@ -3,6 +3,7 @@ import ctypes
 import hashlib
 import json
 import math
+import re
 import os
 import secrets
 import time
@@ -15,7 +16,6 @@ import requests
 
 GRAPH_API_VERSION = "v27.0"
 PUBLIC_BASE_URL_ENV = "VIRALCLIP_PUBLIC_BASE_URL"
-TUNNEL_PASSWORD_ENV = "VIRALCLIP_ACCESS_PASSWORD"
 META_WEBHOOK_TOKEN_ENV = "VIRALCLIP_META_WEBHOOK_VERIFY_TOKEN"
 TIKTOK_UPLOAD_HOSTS = frozenset({
     "open-upload.tiktokapis.com",
@@ -164,14 +164,6 @@ def authorization_url(provider, credentials, state, challenge):
         if not instagram_public_base_url():
             raise PublishingError(
                 f"Configura {PUBLIC_BASE_URL_ENV} con la URL HTTPS del túnel antes de autorizar Instagram."
-            )
-        if not os.environ.get(TUNNEL_PASSWORD_ENV, "").strip():
-            raise PublishingError(
-                f"Configura {TUNNEL_PASSWORD_ENV} para proteger ViralClip antes de abrir el túnel."
-            )
-        if not os.environ.get(META_WEBHOOK_TOKEN_ENV, "").strip():
-            raise PublishingError(
-                f"Configura {META_WEBHOOK_TOKEN_ENV} antes de autorizar Instagram."
             )
         params = {
             "client_id": credentials["app_id"],
@@ -399,6 +391,7 @@ def _post_tiktok_video(
     privacy,
     brand_content_toggle=False,
     brand_organic_toggle=False,
+    checkpoint=None,
 ):
     size = path.stat().st_size
     if size <= 0:
@@ -441,6 +434,8 @@ def _post_tiktok_video(
         raise PublishingError(
             f"TikTok devolvió un host de carga no autorizado ({upload_host or 'ausente'})."
         )
+    if checkpoint:
+        checkpoint({"id": publish_id})
     with path.open("rb") as video:
         for index in range(chunks):
             start = index * chunk_size
@@ -470,13 +465,7 @@ def _post_tiktok_video(
                 ) from exc
     deadline = time.monotonic() + 300
     while time.monotonic() < deadline:
-        status_response = requests.post(
-            "https://open.tiktokapis.com/v2/post/publish/status/fetch/",
-            headers={"Authorization": f"Bearer {token['access_token']}"},
-            json={"publish_id": publish_id},
-            timeout=REQUEST_TIMEOUT,
-        )
-        status = _response_json(status_response).get("data", {}).get("status")
+        status = tiktok_status(token, publish_id)
         if status == "PUBLISH_COMPLETE":
             return publish_id
         if status == "FAILED":
@@ -487,6 +476,16 @@ def _post_tiktok_video(
     raise PublishingError(
         "TikTok sigue procesando el vídeo. Verifica la cuenta antes de volver a publicarlo."
     )
+
+
+def tiktok_status(token, publish_id):
+    response = requests.post(
+        "https://open.tiktokapis.com/v2/post/publish/status/fetch/",
+        headers={"Authorization": f"Bearer {token['access_token']}"},
+        json={"publish_id": publish_id},
+        timeout=REQUEST_TIMEOUT,
+    )
+    return _response_json(response).get("data", {}).get("status")
 
 
 def tiktok_chunk_plan(size):
@@ -500,7 +499,7 @@ def tiktok_chunk_plan(size):
     return chunk_size, size // chunk_size
 
 
-def _post_instagram_reel(credentials, token, path, caption):
+def _post_instagram_reel(credentials, token, path, caption, checkpoint=None):
     version = credentials.get("graph_api_version", GRAPH_API_VERSION)
     account_id = token["account_id"]
     create_response = requests.post(
@@ -521,6 +520,8 @@ def _post_instagram_reel(credentials, token, path, caption):
     expected_prefix = f"https://rupload.facebook.com/ig-api-upload/{version}/"
     if not upload_uri.startswith(expected_prefix):
         raise PublishingError("Instagram devolvió una dirección de carga no válida.")
+    if checkpoint:
+        checkpoint({"id": container_id, "version": version})
     with path.open("rb") as video:
         upload_response = requests.post(
             upload_uri,
@@ -538,15 +539,7 @@ def _post_instagram_reel(credentials, token, path, caption):
 
     deadline = time.monotonic() + 300
     while time.monotonic() < deadline:
-        status_response = requests.get(
-            f"https://graph.facebook.com/{version}/{container_id}",
-            params={
-                "fields": "status_code",
-                "access_token": token["access_token"],
-            },
-            timeout=REQUEST_TIMEOUT,
-        )
-        status = _response_json(status_response).get("status_code")
+        status = instagram_status(token, container_id, version)
         if status == "FINISHED":
             break
         if status in {"ERROR", "EXPIRED"}:
@@ -566,7 +559,44 @@ def _post_instagram_reel(credentials, token, path, caption):
     return _response_json(publish_response).get("id") or container_id
 
 
-def _post_youtube_video(token, path, title, caption, privacy):
+def instagram_status(token, container_id, version):
+    response = requests.get(
+        f"https://graph.facebook.com/{version}/{container_id}",
+        params={"fields": "status_code", "access_token": token["access_token"]},
+        timeout=REQUEST_TIMEOUT,
+    )
+    return _response_json(response).get("status_code")
+
+
+def valid_youtube_session(url):
+    if not isinstance(url, str):
+        return False
+    parts = urlsplit(url)
+    return (parts.scheme == "https" and parts.netloc == "www.googleapis.com"
+            and parts.path.startswith("/upload/youtube/"))
+
+
+def confirmed_youtube_offset(response, size):
+    reported = response.headers.get("Range")
+    if not reported:
+        return 0
+    match = re.fullmatch(r"bytes=0-(\d+)", reported)
+    if not match or int(match[1]) >= size:
+        raise PublishingError("YouTube devolvió un rango de carga inválido.")
+    return int(match[1]) + 1
+
+
+def youtube_session_status(url, size):
+    if not valid_youtube_session(url):
+        raise PublishingError("Sesión de YouTube inválida.")
+    return requests.put(
+        url, data=b"",
+        headers={"Content-Length": "0", "Content-Range": f"bytes */{size}"},
+        timeout=REQUEST_TIMEOUT, allow_redirects=False,
+    )
+
+
+def start_youtube_upload(token, path, title, caption, privacy):
     metadata = {
         "snippet": {"title": title, "description": caption, "categoryId": "22"},
         "status": {"privacyStatus": privacy},
@@ -588,11 +618,27 @@ def _post_youtube_video(token, path, title, caption, privacy):
     except requests.RequestException as exc:
         raise PublishingError(f"YouTube no pudo iniciar la carga: {exc}") from exc
     upload_url = response.headers.get("Location")
-    if not upload_url or not upload_url.startswith("https://www.googleapis.com/upload/youtube/"):
+    if not valid_youtube_session(upload_url):
         raise PublishingError("YouTube no devolvió una dirección de carga reanudable válida.")
+    return upload_url
+
+
+def _post_youtube_video(token, path, title, caption, privacy, checkpoint=None, session=None):
     size = path.stat().st_size
     offset = 0
-    payload = None
+    if session:
+        upload_url = session["url"]
+        response = youtube_session_status(upload_url, size)
+        if response.status_code in (200, 201):
+            return youtube_video_id(response)
+        if response.status_code != 308:
+            raise PublishingError("La sesión de YouTube no se puede reanudar.")
+        offset = confirmed_youtube_offset(response, size)
+    else:
+        upload_url = start_youtube_upload(token, path, title, caption, privacy)
+        if checkpoint:
+            checkpoint({"url": upload_url, "size": size})
+    stalls = 0
     with path.open("rb") as video:
         while offset < size:
             video.seek(offset)
@@ -608,10 +654,16 @@ def _post_youtube_video(token, path, title, caption, privacy):
                     "Content-Length": str(len(chunk)),
                     "Content-Range": f"bytes {offset}-{end}/{size}",
                 },
-                timeout=(15, 300),
+                timeout=(15, 300), allow_redirects=False,
             )
             if upload_response.status_code == 308:
-                offset = end + 1
+                next_offset = confirmed_youtube_offset(upload_response, size)
+                if next_offset > end + 1:
+                    raise PublishingError("YouTube confirmó más bytes de los enviados.")
+                stalls = stalls + 1 if next_offset <= offset else 0
+                if stalls >= 3:
+                    raise PublishingError("La sesión de YouTube dejó de avanzar.")
+                offset = next_offset
                 continue
             if upload_response.status_code not in (200, 201):
                 try:
@@ -621,11 +673,12 @@ def _post_youtube_video(token, path, title, caption, privacy):
                         "Falló la carga a YouTube. Verifica el canal antes de volver a publicar."
                     ) from exc
                 raise PublishingError(f"YouTube devolvió el estado {upload_response.status_code}.")
-            payload = _response_json(upload_response)
-            offset = end + 1
-    if payload is None:
-        raise PublishingError("YouTube no confirmó la publicación del vídeo.")
-    video_id = payload.get("id")
+            return youtube_video_id(upload_response)
+    raise PublishingError("YouTube no confirmó la publicación del vídeo.")
+
+
+def youtube_video_id(response):
+    video_id = _response_json(response).get("id")
     if not video_id:
         raise PublishingError("YouTube no devolvió el identificador del vídeo publicado.")
     return video_id
@@ -641,15 +694,17 @@ def upload_video(
     privacy,
     brand_content_toggle=False,
     brand_organic_toggle=False,
+    checkpoint=None,
+    session=None,
 ):
     path = Path(path)
     if not path.is_file() or path.suffix.lower() != ".mp4":
         raise PublishingError("El clip MP4 ya no está disponible en la biblioteca.")
     token = refresh_tokens(provider, credentials, token)
     if provider == "youtube":
-        remote_id = _post_youtube_video(token, path, title, caption, privacy)
+        remote_id = _post_youtube_video(token, path, title, caption, privacy, checkpoint, session)
     elif provider == "instagram":
-        remote_id = _post_instagram_reel(credentials, token, path, caption)
+        remote_id = _post_instagram_reel(credentials, token, path, caption, checkpoint)
     elif provider == "tiktok":
         remote_id = _post_tiktok_video(
             token,

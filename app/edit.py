@@ -1,7 +1,16 @@
-import os, subprocess, time, cv2, numpy as np
+import os
+import subprocess
+import time
+from pathlib import Path
+
+import cv2
+import numpy as np
 from scipy.ndimage import uniform_filter1d
 from ultralytics import YOLO
-from hardware import gpu_is_safe, gpu_status, nvenc_gpu_is_safe, nvenc_gpu_resources_are_safe
+from active_speaker import ActiveSpeaker
+from config import EXPORT_DIMENSIONS, QUALITY_PROFILES
+from hardware import (gpu_is_safe, gpu_status, nvenc_gpu_is_safe,
+                      nvenc_gpu_resources_are_safe, telemetry_is_safe)
 
 YOLO_IMAGE_SIZE = 640
 YOLO_FRAME_STRIDE = 3
@@ -13,18 +22,12 @@ CAMERA_ALPHA = 0.06
 MAX_CAMERA_PAN_CROPS_PER_SECOND = 0.22
 FULL_FRAME_FALLBACK_RATIO = 0.25
 SMALL_SUBJECT_WIDTH_RATIO = 0.22
-OUTPUT_WIDTH = 1080
-OUTPUT_HEIGHT = 1920
 
 def run(cmd, cwd=None):
-    result = subprocess.run(cmd, cwd=cwd, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, text=True)
+    result = subprocess.run(cmd, cwd=cwd, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE,
+                            text=True, encoding="utf-8", errors="replace", timeout=900)
     if result.returncode != 0:
         raise subprocess.CalledProcessError(result.returncode, cmd, stderr=result.stderr)
-
-def cut(src, s, e, dst):
-    run(["ffmpeg","-y","-ss",f"{s:.2f}","-i",str(src),"-t",f"{e-s:.2f}",
-         "-c:v","libx264","-preset","ultrafast","-crf","12",
-         "-c:a","aac","-b:a","256k",str(dst)])
 
 def smooth_camera(raw, cw, fps=30):
     if not raw.size:
@@ -59,7 +62,7 @@ def should_fit_full_frame(person_counts, person_width_ratios=()):
 
 _models = {}
 
-def track_x(clip, step=2):
+def track_x(clip, step=2, speaker=False):
     cap = cv2.VideoCapture(str(clip))
     W, H = cap.get(3), cap.get(4)
     n, fps = int(cap.get(7)), cap.get(cv2.CAP_PROP_FPS)
@@ -73,15 +76,51 @@ def track_x(clip, step=2):
     pts, last = [], W / 2
     person_counts = []
     person_width_ratios = []
+    shots = [0]
+    speaker_choices = 0
+    speaker_tracker = None
+    if speaker:
+        speech_audio = subprocess.run(
+            ["ffmpeg", "-nostdin", "-v", "error", "-i", str(clip), "-vn", "-ac", "1", "-ar", "16000",
+             "-f", "f32le", "-"], capture_output=True, timeout=60, check=False,
+        ).stdout
+        if speech_audio:
+            speaker_tracker = ActiveSpeaker(np.frombuffer(speech_audio, dtype=np.float32), 16000, step / fps)
+    previous_histogram = None
+    identity = None
 
     def record_detection(result):
-        nonlocal last
+        nonlocal last, previous_histogram, identity, speaker_choices
+        sample = cv2.resize(result.orig_img, (32, 18), interpolation=cv2.INTER_AREA)
+        hsv = cv2.cvtColor(sample, cv2.COLOR_BGR2HSV)
+        histogram = cv2.calcHist([hsv], [0, 2], None, [16, 8], [0, 180, 0, 256])
+        cv2.normalize(histogram, histogram, norm_type=cv2.NORM_L1)
+        if previous_histogram is not None and cv2.compareHist(
+            previous_histogram, histogram, cv2.HISTCMP_BHATTACHARYYA
+        ) > 0.65:
+            shots.append(len(pts))
+            identity = None
+            last = W / 2
+            if speaker_tracker is not None:
+                speaker_tracker.reset()
+        previous_histogram = histogram
         boxes = result.boxes
         if boxes is not None and len(boxes):
             detected = boxes.xyxy.cpu().numpy()
             person_counts.append(len(detected))
             person_width_ratios.append(float(np.max(detected[:, 2] - detected[:, 0]) / W))
             largest = ((detected[:, 2] - detected[:, 0]) * (detected[:, 3] - detected[:, 1])).argmax()
+            ids = boxes.id.cpu().numpy() if boxes.id is not None else None
+            if ids is not None:
+                matches = np.flatnonzero(ids == identity)
+                largest = int(matches[0]) if matches.size else largest
+                identity = ids[largest]
+            if speaker_tracker is not None:
+                picked = speaker_tracker.pick(result.orig_img, detected, ids, len(pts))
+                if picked is not None:
+                    speaker_choices += 1
+                    largest = picked
+                    identity = ids[picked]
             last = float((detected[largest, 0] + detected[largest, 2]) / 2)
         else:
             person_counts.append(0)
@@ -89,7 +128,8 @@ def track_x(clip, step=2):
         pts.append(last)
 
     device = 0 if gpu_is_safe() else "cpu"
-    model_path = os.path.join(os.path.dirname(__file__), "yolo11n.pt" if device == "cpu" else "yolo11s.pt")
+    models_dir = Path(os.environ.get("VF_YOLO_MODELS", Path(__file__).parent)).resolve()
+    model_path = str(models_dir / ("yolo11n.pt" if device == "cpu" else "yolo11s.pt"))
     if model_path not in _models:
         _models[model_path] = YOLO(model_path)
     model = _models[model_path]
@@ -101,7 +141,7 @@ def track_x(clip, step=2):
                                  vid_stride=step, imgsz=YOLO_IMAGE_SIZE, verbose=False, device=device)
         for r in detections:
             if device == 0 and time.monotonic() - last_safety_check >= 3:
-                if not gpu_is_safe():
+                if not telemetry_is_safe(gpu_status(), check_utilization=False):
                     raise RuntimeError("YOLO detuvo CUDA por el limite de seguridad de la GPU.")
                 last_safety_check = time.monotonic()
             record_detection(r)
@@ -113,7 +153,12 @@ def track_x(clip, step=2):
         person_counts.clear()
         person_width_ratios.clear()
         last = W / 2
-        cpu_model_path = os.path.join(os.path.dirname(__file__), "yolo11n.pt")
+        shots[:] = [0]
+        previous_histogram = identity = None
+        speaker_choices = 0
+        if speaker_tracker is not None:
+            speaker_tracker.reset()
+        cpu_model_path = str(models_dir / "yolo11n.pt")
         if cpu_model_path not in _models:
             _models[cpu_model_path] = YOLO(cpu_model_path)
         cpu_model = _models[cpu_model_path]
@@ -126,90 +171,113 @@ def track_x(clip, step=2):
     raw = np.interp(np.arange(n), np.arange(len(pts)) * step, pts)
     raw = np.clip(raw, cw / 2, W - cw / 2)
     fit_full_frame = should_fit_full_frame(person_counts, person_width_ratios)
+    if speaker and speaker_choices / len(pts) >= 0.45:
+        fit_full_frame = False
     if fit_full_frame:
         print("Encuadre amplio: se conserva el fotograma completo cuando no hay un sujeto unico claro.")
-    return smooth_camera(raw, cw, fps), fit_full_frame
+    boundaries = [index * step for index in shots if index * step < n] + [n]
+    camera = np.concatenate([smooth_camera(raw[start:end], cw, fps)
+                             for start, end in zip(boundaries, boundaries[1:])])
+    return camera, fit_full_frame
 
 
 AF = "highpass=f=80,afftdn=nr=12:nf=-35,acompressor=threshold=-20dB:ratio=3:attack=5:release=80,loudnorm=I=-14:TP=-1.5:LRA=11"
-VF = (
-    f"[0:v]split=2[bgsrc][fgsrc];"
-    f"[bgsrc]scale=108:192:flags=area,boxblur=4:1,"
-    f"scale={OUTPUT_WIDTH}:{OUTPUT_HEIGHT}:flags=bilinear,eq=brightness=-0.18[bg];"
-    f"[fgsrc]scale={OUTPUT_WIDTH}:{OUTPUT_HEIGHT}:force_original_aspect_ratio=decrease:flags=lanczos[fg];"
-    f"[bg][fg]overlay=(W-w)/2:(H-h)/2:shortest=1,"
-    f"unsharp=5:5:0.35:5:5:0.2,subtitles={{ass}}[v]"
-)
+def composition(ass_name, orientation, fill):
+    width, height = EXPORT_DIMENSIONS[orientation]
+    if fill:
+        return (f"[framed]scale={width}:{height}:force_original_aspect_ratio=increase:"
+                f"force_divisible_by=2,crop={width}:{height},setsar=1,subtitles={ass_name}[v]")
+    fit = (f"scale={width}:{height}:force_original_aspect_ratio=decrease:"
+           "force_divisible_by=2:flags=lanczos,setsar=1")
+    if orientation == "horizontal":
+        return f"[framed]{fit},pad={width}:{height}:(ow-iw)/2:(oh-ih)/2,setsar=1,subtitles={ass_name}[v]"
+    return (
+        "[framed]split=2[bgsrc][fgsrc];"
+        f"[bgsrc]scale={width//10}:{height//10}:force_original_aspect_ratio=increase:"
+        f"force_divisible_by=2,crop={width//10}:{height//10},setsar=1,boxblur=4:1,"
+        f"scale={width}:{height}:flags=bilinear,setsar=1,eq=brightness=-0.18[bg];"
+        f"[fgsrc]{fit}[fg];"
+        f"[bg][fg]overlay=(W-w)/2:(H-h)/2:shortest=1,setsar=1,subtitles={ass_name}[v]"
+    )
 
-def render_vertical(clip, ass_name, out, cwd):
-    xs, fit_full_frame = track_x(clip, step=YOLO_FRAME_STRIDE)
-    probe = cv2.VideoCapture(str(clip))
-    Wd, H, fps = int(probe.get(3)), int(probe.get(4)), probe.get(5)
-    probe.release()
-    if Wd <= 0 or H <= 0 or fps <= 0:
-        raise RuntimeError(f"No se pudo leer el video para renderizar: {clip}")
-    frame_step = max(1, int(np.ceil(fps / MAX_RENDER_FPS)))
-    output_fps = fps / frame_step
-    cw = Wd if fit_full_frame else min(Wd, int(H * 9 / 16 * FRAMING_SCALE)) // 2 * 2
-    if cw < 2:
-        raise RuntimeError("El video tiene dimensiones incompatibles con el recorte vertical.")
-    logp = os.path.join(cwd, "ffmpeg_render.log")
+
+def write_camera_commands(path, positions, proxy_width):
+    previous = None
+    with path.open("w", encoding="ascii") as commands:
+        for index, center in enumerate(positions):
+            left = round(float(center) / proxy_width, 5)
+            if left != previous:
+                # FFmpeg uses the display-normalized frame dimensions at render time.
+                when = max(0, index / MAX_RENDER_FPS - 0.002)
+                commands.write(f"{when:.6f} crop@camera x iw*{left}-ow/2;\n")
+                previous = left
+
+
+def source_dimensions(source):
+    probe = cv2.VideoCapture(str(source))
+    try:
+        width, height = int(probe.get(3)), int(probe.get(4))
+    finally:
+        probe.release()
+    if min(width, height) < 2:
+        raise RuntimeError("No se pudo leer el vídeo para renderizarlo.")
+    return width, height
+
+
+def run_encoder(command, cwd, use_gpu):
+    with (Path(cwd) / "ffmpeg_render.log").open("wb") as log:
+        with subprocess.Popen(command, cwd=cwd, stdout=subprocess.DEVNULL, stderr=log) as process:
+            deadline = time.monotonic() + 900
+            while True:
+                try:
+                    return process.wait(timeout=3) == 0
+                except subprocess.TimeoutExpired:
+                    exhausted = time.monotonic() >= deadline
+                    unsafe = use_gpu and not nvenc_gpu_resources_are_safe(gpu_status())
+                    if exhausted or unsafe:
+                        process.kill()
+                        process.wait()
+                        return False
+
+
+def render_vertical(source, start, end, ass_name, out, cwd, quality="ultra", framing="auto",
+                    orientation="vertical"):
+    profile = QUALITY_PROFILES[quality]
+    source = Path(source).resolve()
+    cwd = Path(cwd).resolve()
+    fps_filter = f"fps={MAX_RENDER_FPS},scale=w='max(2,trunc(iw*sar/2)*2)':h='max(2,trunc(ih/2)*2)',setsar=1"
+    input_args = ["-ss", f"{start:.6f}", "-t", f"{end - start:.6f}", "-i", str(source)]
+    graph_input = f"[0:v]{fps_filter}"
+    if orientation == "vertical" and framing in {"auto", "speaker"}:
+        proxy = cwd / "tracking.mp4"
+        try:
+            audio_args = ["-map", "0:a:0?", "-c:a", "aac", "-ar", "16000", "-ac", "1"] if framing == "speaker" else ["-an"]
+            run(["ffmpeg", "-nostdin", "-y", *input_args, "-map", "0:v:0",
+                 "-vf", f"{fps_filter},scale=-2:360,setsar=1", *audio_args, "-c:v", "libx264",
+                 "-preset", "ultrafast", "-crf", "25", str(proxy)], cwd=cwd)
+            proxy_width, proxy_height = source_dimensions(proxy)
+            if proxy_width / proxy_height > 9 / 16 * FRAMING_SCALE:
+                positions, fit_full_frame = track_x(proxy, step=YOLO_FRAME_STRIDE, speaker=framing == "speaker")
+                if not fit_full_frame:
+                    command_path = cwd / "camera.txt"
+                    write_camera_commands(command_path, positions, proxy_width)
+                    crop = f"trunc(min(iw,ih*9/16*{FRAMING_SCALE})/2)*2"
+                    graph_input += f",sendcmd=f={command_path.name},crop@camera=w='{crop}':h=ih"
+        finally:
+            proxy.unlink(missing_ok=True)
+    graph_input += "[framed];"
+    graph = graph_input + composition(ass_name, orientation, framing == "fill")
     encoders = []
     if nvenc_gpu_is_safe():
-        encoders.append(["-c:v","h264_nvenc","-preset","p4","-rc","vbr","-cq","17","-b:v","20M",
-                         "-maxrate","24M","-bufsize","48M"])
-    else:
-        print("NVENC omitido por seguridad; renderizando en CPU.")
-    encoders.append(["-c:v","libx264","-preset","superfast","-crf","15"])
-
-    last_error = None
+        encoders.append(["-c:v", "h264_nvenc", "-preset", profile["nvenc_preset"], "-rc", "vbr",
+                         "-cq", profile["cq"], "-b:v", "20M", "-maxrate", "24M", "-bufsize", "48M"])
+    encoders.append(["-c:v", "libx264", "-preset", profile["cpu_preset"], "-crf", profile["crf"]])
     for encoder in encoders:
-        cap = cv2.VideoCapture(str(clip))
-        with open(logp, "wb") as log:
-            ff = subprocess.Popen(["ffmpeg","-y","-f","rawvideo","-pix_fmt","bgr24","-s",f"{cw}x{H}","-r",str(output_fps),
-                "-i","-","-i",str(clip),"-filter_complex",VF.format(ass=ass_name),"-map","[v]","-map","1:a?","-af",AF,
-                *encoder,"-pix_fmt","yuv420p","-c:a","aac","-ar","48000","-b:a","256k",
-                "-shortest","-movflags","+faststart",str(out)],
-                stdin=subprocess.PIPE, stderr=log, cwd=cwd)
-            try:
-                i = 0
-                gpu_limit_hit = False
-                last_safety_check = time.monotonic()
-                while True:
-                    ok, frame = cap.read()
-                    if not ok:
-                        break
-                    if i % frame_step == 0:
-                        if encoder[1] == "h264_nvenc" and time.monotonic() - last_safety_check >= 3:
-                            if not nvenc_gpu_resources_are_safe(gpu_status()):
-                                gpu_limit_hit = True
-                                ff.kill()
-                                break
-                            last_safety_check = time.monotonic()
-                        x0 = 0 if fit_full_frame else int(np.clip(xs[min(i, len(xs)-1)] - cw / 2, 0, Wd - cw))
-                        ff.stdin.write(frame[:, x0:x0 + cw].tobytes())
-                    i += 1
-                ff.stdin.close()
-                returncode = ff.wait()
-            except OSError as exc:
-                last_error = exc
-                if ff.poll() is None:
-                    ff.kill()
-                ff.wait()
-                returncode = ff.returncode
-            finally:
-                cap.release()
-        if returncode == 0:
+        command = ["ffmpeg", "-nostdin", "-y", *input_args, "-filter_complex", graph,
+                   "-map", "[v]", "-map", "0:a:0?", "-af", AF, *encoder, "-pix_fmt", "yuv420p",
+                   "-c:a", "aac", "-ar", "48000", "-b:a", "256k",
+                   "-shortest", "-movflags", "+faststart", str(Path(out).resolve())]
+        if run_encoder(command, cwd, use_gpu=encoder[1] == "h264_nvenc"):
             return
-        with open(logp, "r", errors="ignore") as log:
-            last_error = RuntimeError(log.read()[-1500:])
-        if encoder[1] == "h264_nvenc":
-            print("GPU alcanzo el limite de seguridad o fallo NVENC; reintentando el render con x264 en CPU."
-                  if gpu_limit_hit else "Fallo NVENC; se reintentara el render con x264 en CPU.")
-            try:
-                os.remove(out)
-            except FileNotFoundError:
-                pass
-            continue
-        raise RuntimeError("FFmpeg fallo:\n" + str(last_error)) from last_error
-    raise RuntimeError("No fue posible renderizar el clip.") from last_error
+    detail = (cwd / "ffmpeg_render.log").read_text(encoding="utf-8", errors="replace")[-1500:]
+    raise RuntimeError(f"Falló FFmpeg: {detail}")

@@ -1,5 +1,4 @@
 import asyncio
-import base64
 import hashlib
 import hmac
 import json
@@ -617,59 +616,15 @@ class ExplicitApprovalTests(unittest.TestCase):
         self.assertEqual(raised.exception.status_code, 400)
         self.assertIn("credenciales", raised.exception.detail.lower())
 
-    def test_public_tunnel_auth_requires_expected_basic_credentials(self):
-        good_header = "Basic " + base64.b64encode(
-            b"viralclip:test-password"
-        ).decode("ascii")
-        wrong_user = "Basic " + base64.b64encode(
-            b"someone:test-password"
-        ).decode("ascii")
+    def test_main_studio_rejects_public_hosts_and_sidecar_only_exposes_meta(self):
+        from fastapi.testclient import TestClient
 
-        self.assertTrue(api.valid_tunnel_auth(good_header, "test-password"))
-        self.assertFalse(api.valid_tunnel_auth(wrong_user, "test-password"))
-        self.assertFalse(api.valid_tunnel_auth("Basic not-base64", "test-password"))
-
-    def test_public_tunnel_middleware_protects_site_but_exempts_oauth_and_webhook(self):
-        authorization = "Basic " + base64.b64encode(
-            b"viralclip:test-password"
-        ).decode("ascii")
-
-        async def invoke(path, auth_header=None):
-            headers = [(b"host", b"tunnel.example")]
-            if auth_header:
-                headers.append((b"authorization", auth_header.encode("ascii")))
-            request = api.Request({
-                "type": "http",
-                "http_version": "1.1",
-                "method": "GET",
-                "scheme": "https",
-                "path": path,
-                "raw_path": path.encode("ascii"),
-                "query_string": b"",
-                "headers": headers,
-                "client": ("127.0.0.1", 12345),
-                "server": ("tunnel.example", 443),
-            })
-
-            async def call_next(_request):
-                return api.Response("ok", status_code=204)
-
-            return await api.protect_public_tunnel(request, call_next)
-
-        with patch.dict(os.environ, {
-            "VIRALCLIP_PUBLIC_BASE_URL": "https://tunnel.example",
-            "VIRALCLIP_ACCESS_PASSWORD": "test-password",
-        }):
-            self.assertEqual(asyncio.run(invoke("/")).status_code, 401)
-            self.assertEqual(asyncio.run(invoke("/", authorization)).status_code, 204)
-            self.assertEqual(
-                asyncio.run(invoke("/api/publishing/oauth/instagram/callback")).status_code,
-                204,
-            )
-            self.assertEqual(
-                asyncio.run(invoke("/api/publishing/instagram/webhook")).status_code,
-                204,
-            )
+        studio = TestClient(api.app, base_url="https://tunnel.example")
+        self.assertEqual(studio.get("/").status_code, 403)
+        public = TestClient(api.tunnel_app, base_url="https://tunnel.example")
+        for path in ("/", "/api/library", "/api/status", "/docs", "/openapi.json"):
+            self.assertEqual(public.get(path).status_code, 404)
+        self.assertEqual(public.get("/api/publishing/oauth/instagram/callback").status_code, 422)
 
     def test_meta_webhook_verification_checks_token_and_returns_challenge(self):
         with patch.dict(os.environ, {"VIRALCLIP_META_WEBHOOK_VERIFY_TOKEN": "expected-token"}):
