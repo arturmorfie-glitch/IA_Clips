@@ -1,188 +1,179 @@
-# ViralClip Studio
+# ViralClip Studio — guía de uso y del proyecto
 
-ViralClip convierte vídeos largos en clips verticales listos para TikTok, Reels y Shorts.
+ViralClip toma un vídeo largo, busca momentos que se entiendan por sí solos y te deja revisarlos antes de exportarlos. Puedes crear clips **verticales**, **horizontales** o en ambos formatos. El procesamiento se hace en tu equipo; conectar una red social y enviarle un clip son pasos aparte y voluntarios.
 
-## Iniciar la interfaz en Windows
+## 1. Por qué ves dos carpetas
 
-En PowerShell o CMD, desde la carpeta del proyecto:
+| Carpeta | Qué contiene |
+| --- | --- |
+| `C:\viralclip` | El proyecto original, en la rama `main`. También están aquí tu entorno de Python, modelos, biblioteca e historial existentes. |
+| `C:\viralclip.worktrees\ok-me-gustan-tus-ideas-vamos-a-aplicarlas` | La carpeta de trabajo con la versión mejorada. Git la llama *worktree*: es otra carpeta para trabajar en una rama del mismo repositorio, no una copia completa de tus vídeos y modelos. |
+
+**Para usar las mejoras, abre el código del worktree y conserva los datos en `C:\viralclip`.** El acceso directo de abajo deja fijada esa combinación: la aplicación nueva usa tu biblioteca de siempre. No hace falta copiar los vídeos ni mover la carpeta original. No ejecutes las dos versiones a la vez sobre la misma biblioteca.
+
+Un término que verás en esta guía: `VF_ROOT` indica **dónde guardar o buscar los datos**, no qué versión de la aplicación se abre. Si arrancas desde el worktree sin indicar ese directorio, la app puede abrir una biblioteca aparte, vacía al principio. Eso no significa que tus vídeos se hayan borrado.
+
+## 2. Crear el acceso directo en Windows
+
+### Qué pasó con tu comando
+
+Los acentos graves que rodeaban el nombre del script eran marcas de formato, **no forman parte del comando**. Además, PowerShell no busca scripts en la carpeta actual por su nombre: usa el prefijo `.`. Por ejemplo, para ejecutar el script existente desde su carpeta, el comando correcto sería:
 
 ```powershell
+.\create_desktop_shortcut.ps1
+```
+
+**Pero ese script no es el adecuado para tu instalación actual:** busca `venv\Scripts\pythonw.exe` junto al propio script. En el worktree ese entorno no existe; está en `C:\viralclip`. Ejecutar el script desde la carpeta original, en cambio, apuntaría al código antiguo.
+
+### Opción recomendada: un icono para la versión mejorada
+
+Abre PowerShell **una sola vez**. Copia el bloque completo, sin las líneas que marcan el inicio y el final del bloque, pégalo y pulsa Enter. No hace falta estar en ninguna carpeta especial ni abrir PowerShell como administrador.
+
+```powershell
+$studio = 'C:\viralclip.worktrees\ok-me-gustan-tus-ideas-vamos-a-aplicarlas'
+$data = 'C:\viralclip'
+$pythonw = Join-Path $data 'venv\Scripts\pythonw.exe'
+$launcher = Join-Path $studio 'launch_ui.py'
+
+if (-not (Test-Path -LiteralPath $pythonw -PathType Leaf) -or
+    -not (Test-Path -LiteralPath $launcher -PathType Leaf)) {
+    throw 'No se encontro Python o el lanzador. Comprueba las dos rutas del principio.'
+}
+
+$init = "import os,runpy; os.environ.update(VF_ROOT='C:/viralclip', VF_PYTHON='C:/viralclip/venv/Scripts/python.exe', HF_HOME='C:/viralclip/Models/hf', VF_YOLO_MODELS='C:/viralclip/app'); runpy.run_path('C:/viralclip.worktrees/ok-me-gustan-tus-ideas-vamos-a-aplicarlas/launch_ui.py', run_name='__main__')"
+$desktop = [Environment]::GetFolderPath('Desktop')
+$link = Join-Path $desktop 'ViralClip Studio - Mejorado.lnk'
+$shell = New-Object -ComObject WScript.Shell
+$shortcut = $shell.CreateShortcut($link)
+$shortcut.TargetPath = $pythonw
+$shortcut.Arguments = '-B -c "' + $init + '"'
+$shortcut.WorkingDirectory = $studio
+$shortcut.IconLocation = $pythonw + ',0'
+$shortcut.Description = 'Abre la version mejorada con tu biblioteca existente.'
+$shortcut.Save()
+Write-Host "Acceso directo creado: $link"
+```
+
+Cierra PowerShell y haz doble clic en **ViralClip Studio - Mejorado** en el escritorio. El lanzador espera a que la aplicación responda y abre [ViralClip Studio](http://127.0.0.1:8000) en el navegador sin dejar una terminal abierta. Si repites el bloque, actualizas ese mismo icono. Si mueves las carpetas, adapta todas las rutas antes de volver a crearlo.
+
+**Si el icono abre otra versión:** el puerto 8000 solo admite una aplicación a la vez. El lanzador puede volver a abrir una instancia activa que ya usa la misma biblioteca; no reemplaza automáticamente el programa en ejecución. Cerrar la pestaña del navegador no detiene ViralClip. Antes de cambiar de versión, deja terminar los trabajos y las publicaciones, y cierra la instancia anterior. Si sigue en segundo plano, identifica el proceso con el PID del puerto en el Administrador de tareas; no cierres procesos de Python al azar:
+
+```powershell
+Get-NetTCPConnection -LocalPort 8000 -State Listen |
+    Select-Object LocalAddress, LocalPort, OwningProcess
+```
+
+### Arranque alternativo desde PowerShell
+
+Si el acceso directo no abre, este arranque permite ver mensajes de error. También fija la biblioteca existente:
+
+```powershell
+Set-Location 'C:\viralclip.worktrees\ok-me-gustan-tus-ideas-vamos-a-aplicarlas'
+$env:VF_ROOT = 'C:\viralclip'
 .\run_ui.bat
 ```
 
-Si inicias desde un worktree de Git sin entorno propio, el lanzador de Windows reutiliza el entorno virtual del checkout principal. Los datos siguen en el worktree, salvo que definas `VF_ROOT`. También puedes señalar un intérprete existente con `VF_PYTHON`.
+`run_ui.bat` puede encontrar el entorno virtual del checkout principal. El script del acceso directo y los otros lanzadores no tienen por qué buscarlo de la misma manera. Para uso diario, quédate con el icono; para diagnosticar, usa este comando y consulta `C:\viralclip\Logs\viralclip-launcher.log`. Puedes comprobar qué carpeta de datos está usando la aplicación en [estado local](http://127.0.0.1:8000/api/health), en el campo `workspace`.
 
-Para abrir ViralClip con doble clic y sin dejar una ventana de terminal, ejecuta una vez `create_desktop_shortcut.ps1`. Se creará **ViralClip Studio** en el Escritorio. El acceso directo permite compartir la GPU por etapas: Whisper para transcribir, hasta 22 capas de Ollama durante el análisis y NVENC durante el render. Ollama solo inicia en GPU con al menos 6,5 GB libres y mantiene una reserva runtime de 1,5 GB; YOLO y la generación de metadatos permanecen en CPU. El servidor comprueba temperatura, memoria y utilización antes de iniciar cada etapa; si no hay margen, usa CPU. Los errores HTTP de Ollama se reintentan en CPU y un fallo de NVENC vuelve a x264. Espera a que responda y abre el navegador; si ya está activo, abre la instancia existente. Los mensajes de inicio quedan en `Logs/viralclip-launcher.log`.
+## 3. Crear tu primer clip
 
-El acceso directo usa el modo GPU por etapas. Para mantener todo en CPU:
+1. **Crear clips.** Arrastra el vídeo. Elige qué quieres encontrar —un consejo práctico, una historia, una opinión o una mezcla—, la cantidad deseada y la calidad. La cantidad es un objetivo: si hay poco diálogo útil o los cortes no se entienden solos, puedes recibir menos.
+2. **Buscar candidatos.** Whisper convierte la voz en texto con tiempos. Ollama analiza ese texto para encontrar momentos. Todavía no se han creado MP4 finales.
+3. **Trabajos → Revisar candidatos.** Abre la **Sala de corte**, reproduce cada propuesta y marca cuáles quieres exportar. A veces verás dos cortes del mismo momento; no son dos clips distintos.
+4. **Elige el formato y el encuadre de cada clip.** Puedes conservar todo el plano o llenar la pantalla recortando. Si necesitas cerrar la app antes de terminar, usa **Guardar borrador**.
+5. **Exportar seleccionados.** La aplicación genera los MP4 marcados y los añade a la **Biblioteca**. Allí puedes verlos o descargarlos. Exportar no publica nada en redes.
 
-```powershell
-.\run_ui.bat --cpu-only
-```
+### Qué hace cada control de la Sala de corte
 
-Para usar GPU solo en Whisper:
+| Control | Qué cambia |
+| --- | --- |
+| **Escuchar y ver** | Reproduce A o B sobre el original. No selecciona ni exporta esa versión. |
+| **Usar este corte** | Lleva los límites de esa versión a tu edición. B aparece solo si hay una alternativa basada en texto real: añadir una frase de cierre o entrar por una frase posterior. |
+| **Inicio / Fin** | Cambian los segundos exactos de tu edición. Puedes apartarte de A y B. |
+| **Subtítulos** | Puedes sustituir palabras manteniendo su cantidad para conservar la sincronía. Si cambias los límites, se genera el texto automático para ese intervalo. |
+| **Guía de recorte vertical** | Dibuja un 9:16 centrado sobre el original. La comprobación de rostros revisa tres instantes; no simula el seguimiento final, ni detecta si se pierde un gesto, un objeto o una pantalla importante. |
+| **Guardar borrador** | Guarda la selección y los ajustes. Puedes cerrar y volver más tarde sin iniciar el render. |
+| **Exportar seleccionados** | Genera archivos solo para los candidatos marcados. A/B no equivale a exportar dos archivos; **Ambos** sí, porque significa dos formatos del mismo corte. |
 
-```powershell
-.\run_ui.bat --whisper-gpu
-```
+### Formato y encuadre: no son lo mismo
 
-Para repartir GPU entre Whisper, Ollama y NVENC, sin habilitar YOLO en GPU:
+| Opción | Cuándo elegirla |
+| --- | --- |
+| **Vertical · 1080 × 1920** | Para pantalla de móvil. Si la acción ocurre a lo ancho, conservar todo el plano ocupa menos pantalla pero evita perder los lados. |
+| **Horizontal · 1920 × 1080** | Para entrevistas, deportes, demostraciones y vídeos que quieres ver a pantalla ancha. El modo normal conserva el plano completo; puede añadir márgenes si la fuente no coincide. |
+| **Ambos** | Genera dos MP4 identificados en la biblioteca. Pueden publicarse o descargarse por separado. |
+| **Conservar todo el plano** | Prioriza que se vea toda la imagen. En vertical puede aparecer fondo desenfocado; en horizontal, márgenes. |
+| **Llenar pantalla** | Recorta el centro para llenar el formato elegido. No estira la imagen, pero puede cortar personas u objetos de los bordes. |
+| **Automático / Seguir al hablante** | En vertical, el automático intenta seguir al sujeto cuando hay evidencia suficiente. El seguimiento de hablante es experimental y puede volver al encuadre normal. No se usa para seguir personas en horizontal. |
 
-```powershell
-.\run_ui.bat --split-gpu
-```
+**Ejemplo: boxeo.** Elige **Horizontal → Conservar todo el plano** si quieres ver a los dos boxeadores y el cuadrilátero. Si también quieres un archivo para móvil, elige **Ambos** con ese encuadre y revisa el vertical antes de publicarlo.
 
-En Git Bash, usa el lanzador Bash (no el `.bat`):
+**Si un MP4 antiguo se ve aplastado:** algunos archivos se grabaron con tamaño vertical, pero con una etiqueta que indicaba al reproductor que debía mostrarlos en horizontal. El arreglo solo se aplica a nuevas exportaciones. Ve a **Trabajos → Regenerar**, vuelve a revisar el candidato y exporta en el formato deseado. Se crea una revisión nueva: el archivo antiguo no se corrige ni se sobrescribe automáticamente.
 
-```bash
-./run_ui.sh
-```
+## 4. Dónde están los archivos y qué pasa si algo falla
 
-Para usar CPU-only en Git Bash:
+Con el acceso directo anterior, todas estas carpetas están dentro de `C:\viralclip`:
 
-```bash
-./run_ui.sh --cpu-only
-```
+| Ubicación | Qué guarda |
+| --- | --- |
+| `Archive/<trabajo>/` | Originales subidos desde el navegador. Un trabajo que apunta a un archivo local no mueve ese archivo. |
+| `Exports/<vídeo>-<ejecución>/` | Cada revisión terminada, con MP4, miniaturas e informe. Solo aparece en Biblioteca cuando la exportación termina. |
+| `Transcripts/` | Texto con tiempos y resultados de análisis reutilizables. La transcripción se identifica por el contenido y el modelo, no solo por el nombre del archivo. |
+| `Processing/` | Material temporal y vistas previas. No borres la carpeta completa: trabajos antiguos podrían tener allí su única copia del original. |
+| `Logs/viralclip.db` | Historial, cola, borradores, métricas y configuración de publicación. Las credenciales se protegen con Windows DPAPI para el usuario de Windows. Copiar la base a otro equipo no garantiza poder recuperarlas. |
+| `Logs/viralclip-launcher.log` | Registro de inicio; revísalo si la aplicación no abre. |
 
-También puedes iniciar solo Whisper en GPU desde Git Bash:
+**Reintentar** retoma un trabajo fallido; **Regenerar** crea otro trabajo y otra revisión. Tras un cierre inesperado, el servidor vuelve a poner en cola los trabajos de procesamiento que estaban en marcha. Puede reutilizar el análisis guardado y los archivos ya terminados. Si solo falla el título o la miniatura, el MP4 puede quedar listo igualmente. Un fallo en una subida a redes es distinto: verifica primero qué recibió la plataforma para no duplicar la publicación.
 
-```bash
-./run_ui.sh --whisper-gpu
-```
+## 5. Rendimiento y publicación
 
-Para repartir GPU por etapas desde Git Bash:
+**Rendimiento** tiene dos fuentes de información:
 
-```bash
-./run_ui.sh --split-gpu
-```
+- **Tus decisiones de edición.** ViralClip registra cambios como alargar el cierre, abrir más directo o conservar el plano completo. Si ve un patrón en distintos vídeos, puede sugerirlo. No vuelve a entrenar el modelo, no selecciona B por ti y no garantiza que un corte sea viral.
+- **Lo que pasa después de publicar.** Puedes registrar vistas e interacciones a mano o importar la plantilla CSV. No cambies los identificadores `project`, `clip_file` y `clip_id`; completa la plataforma y la fecha `YYYY-MM-DD`. Si conoces el promedio de segundos vistos, añade `average_watch_seconds`. Guardar de nuevo la misma fecha actualiza esa medición; importar una fecha antigua no sustituye la medición más reciente. Las comparaciones usadas para orientar al selector consideran la plataforma y la antigüedad de la publicación cuando existen datos comparables.
 
-El modo completamente automático también activa el seguimiento YOLO en GPU y es más exigente en VRAM:
+**Rendimiento → Centro de publicación** conecta YouTube, TikTok o Instagram mediante su pantalla de autorización. Necesitas configurar una aplicación de desarrollador en el servicio correspondiente. Usa exactamente la dirección de retorno (*callback*) que muestra el panel. Los permisos y la visibilidad final los decide cada plataforma; por ejemplo, subir a YouTube no obliga al servicio a clasificar el vídeo como Short.
 
-```powershell
-.\run_ui.bat --auto-gpu
-```
+Elige el archivo, revisa título, descripción, cuenta y privacidad, y confirma. **No hay publicación automática ni programada.** Si cambias la conexión antes del envío, una aprobación anterior no se transfiere a la cuenta nueva. Si la entrega se interrumpe, usa **Verificar estado**; en YouTube puedes reanudar la misma sesión si continúa válida. En TikTok e Instagram, la verificación consulta el estado sin volver a subir el MP4.
 
-```bash
-./run_ui.sh --auto-gpu
-```
+### Instagram: solo si quieres conectar esa red
 
-El modelo de transcripción predeterminado es `large-v3-turbo`, una opción más rápida para este equipo. En CPU, Whisper usa hasta 12 hilos lógicos disponibles: una prueba repetida con un clip de 33 segundos en este equipo bajó de unos 20 a 13.5 segundos con el mismo texto transcrito. La primera ejecución puede descargar el modelo. Para priorizar la máxima precisión de transcripción, conserva el modelo anterior:
+Instagram usa Facebook Login for Business y una cuenta profesional vinculada a una página. El panel te pide App ID, App Secret y Configuration ID. El flujo necesita poder identificar la página vinculada y publicar en Instagram; comprueba en Meta los permisos que correspondan a tu configuración.
 
-```bash
-VF_WHISPER_MODEL=large-v3 ./run_ui.sh --cpu-only
-```
+El estudio sigue siendo local en el **puerto 8000**. Para recibir el regreso de Meta se usa un servicio separado en el **puerto 8001**, que solo expone el callback y el webhook. **Nunca apuntes el túnel a 8000.**
 
-Las transcripciones de hasta 24.000 caracteres generan su resumen global en una petición y luego seleccionan clips por ventanas para conservar contexto y calidad; los vídeos más largos resumen primero por fragmentos. El selector usa la cantidad elegida como objetivo y, si hacen falta más opciones, permite candidatos de reserva con puntuación menor, sin relajar los requisitos de duración ni de contexto autónomo. Si no hay suficiente voz reconocible para alcanzar el objetivo, el historial lo indica en vez de fabricar clips.
-
-Los resultados del análisis se almacenan en una caché local identificada por la transcripción, el modelo, las opciones y los criterios de selección. Al regenerar un vídeo sin cambiar esos datos se reutilizan los candidatos sin repetir las consultas a Ollama; si cambian, se calcula un resultado nuevo. Una ventana que falló no se considera un análisis completo y no queda almacenada.
-
-La frase de contexto del clip se conserva en sus metadatos y se muestra en la Biblioteca, pero ya no se añade como texto incrustado al vídeo. Esta mejora aplica a clips nuevos; los MP4 existentes no se modifican.
-
-El render H.264 por CPU usa el preset `superfast` para acortar la codificación; los archivos pueden ser más grandes que con presets más lentos.
-
-El encuadre se adapta al contenido: si no hay exactamente una persona en al menos el 25 % de los fotogramas, o la persona ocupa menos del 22 % del ancho de la fuente en esa proporción de fotogramas, conserva la imagen completa sobre un fondo desenfocado para no cortar escenas, grupos ni actividades. Si hay un sujeto claro y cercano, usa el recorte 9:16 con un 25 % más de anchura de origen. El seguimiento suaviza 0,9 segundos de movimiento, ignora oscilaciones pequeñas y limita los paneos a 0,22 anchos de recorte por segundo.
-
-El render final usa una compresión de mayor calidad (x264 CRF 15 en CPU o NVENC CQ 17 con un máximo de 24 Mbps) y una nitidez menos agresiva para reducir artefactos visibles. Esto puede aumentar el tamaño de los MP4; no añade inferencias ni pasos de IA. Los clips se siguen exportando a 1080×1920 y hasta 30 FPS.
-
-Los clips aprobados se guardan en una revisión nueva bajo `Exports/<vídeo>-<ejecución>/`. Una regeneración no reemplaza archivos ni métricas de una revisión anterior. La revisión aparece en la biblioteca solo después de terminar la exportación; los informes antiguos siguen siendo legibles.
-
-El modo CPU-only aplica al proceso iniciado por el lanzador; no cambia permanentemente Windows ni el entorno virtual. El modo GPU automático también respeta los límites preventivos de telemetría, pero esos límites no pueden detectar todos los fallos del controlador. Cuando Uvicorn indique que el servidor está listo, abre `http://127.0.0.1:8000`.
-
-Si el puerto 8000 ya está ocupado, el lanzador no inicia una segunda API. Abre la dirección anterior si ya corresponde a ViralClip; de lo contrario, detén el proceso que ocupa el puerto antes de intentarlo de nuevo.
-
-La interfaz permite:
-
-- cargar o arrastrar vídeos
-- buscar candidatos, ajustar los cortes y elegir qué clips exportar sin volver a analizar
-- seguir el estado de la cola
-- explorar clips y miniaturas
-- abrir o descargar los MP4 exportados
-- eliminar clips individuales de la Biblioteca (se conserva el vídeo original y el resto de clips)
-- consultar el estado de NVIDIA/CUDA y Ollama
-- registrar reproducciones e interacciones por clip y plataforma, e importar métricas mediante CSV
-
-### ViralLoop: aprendizaje con resultados reales
-
-La sección **Rendimiento** guarda las métricas en `Logs/viralclip.db`. Registra el último total acumulado de cada clip por plataforma. Si vuelves a guardar la misma combinación de clip y plataforma, sus valores se actualizan, evitando sumar snapshots repetidos.
-
-La plantilla CSV descarga una fila identificada para cada clip disponible. Conserva las columnas `project`, `clip_file` y `clip_id`, indica la plataforma (`tiktok`, `instagram_reels`, `youtube_shorts` u `other`) y la fecha como `YYYY-MM-DD`; completa reproducciones e interacciones, y agrega `average_watch_seconds` cuando la plataforma lo proporcione. La retención se calcula comparando ese promedio con la duración del clip. Cada fecha de medición queda guardada; importar un día anterior no rebaja los totales actuales. Las comparaciones son descriptivas, no pruebas de causalidad.
-
-El orden de candidatos se ajusta ligeramente a partir de tus decisiones editoriales cuando hay suficiente evidencia en vídeos distintos. Si hay datos de retención con fecha de publicación conocida, el aprendizaje compara mediciones de la primera semana **dentro de cada plataforma** y no usa señales contradictorias. Nunca relaja los filtros de calidad ni usa las métricas de versiones de la misma fuente al regenerarla.
-
-### Centro de publicación
-
-El panel **Rendimiento → Centro de publicación** permite conectar cuentas mediante OAuth, elegir un clip, revisar su título y descripción, seleccionar destinos y privacidad y autorizar cada subida explícitamente. No hay publicación automática ni programación. La aprobación fija una conexión OAuth y el hash del archivo. Volver a conectar una cuenta invalida las aprobaciones pendientes para la conexión anterior. Ante una interrupción, usa **Verificar estado**; si YouTube conserva la sesión, puedes reanudar esa misma subida. TikTok e Instagram se consultan sin volver a enviar el vídeo. Si ya no se puede consultar, confirma manualmente el resultado en la cuenta original antes de cerrar la entrega como no publicada.
-
-Antes de conectar una cuenta, crea una aplicación en el portal de desarrolladores de cada plataforma y guarda sus credenciales en el panel. Para YouTube y TikTok registra el callback local exacto mostrado allí. Para Instagram, configura el túnel HTTPS y registra el callback público descrito abajo. No compartas los secretos de desarrollador ni tokens. ViralClip los protege localmente con Windows DPAPI y no los devuelve a la interfaz.
-
-- **YouTube Shorts:** configura un cliente OAuth de Google con el permiso `youtube.upload`. ViralClip sube el MP4 con la privacidad que selecciones; YouTube determina si corresponde clasificarlo como Short.
-- **Instagram Reels:** ViralClip usa Instagram API con **Facebook Login for Business** y carga reanudable. La cuenta profesional debe estar vinculada a una Página de Facebook y el usuario que autoriza debe tener tareas suficientes sobre esa Página. Crea una configuración de Facebook Login for Business que solicite únicamente `instagram_basic`, `instagram_content_publish` y `pages_show_list`; no agregues permisos de mensajes, comentarios ni anuncios. Guarda el Configuration ID junto al App ID y App Secret. El flujo obtiene la cuenta profesional desde la Página y publica usando su token de Página. Si cambias la configuración, desconecta y vuelve a autorizar Instagram. Standard Access sirve para cuentas que posees o gestionas; para cuentas de terceros se necesita Advanced Access y App Review.
-- **TikTok:** registra la plataforma **Desktop** en Login Kit y el callback local exacto. Añade Content Posting API y solicita `video.publish`. ViralClip usa el PKCE con SHA-256 hexadecimal requerido por Login Kit Desktop. Selecciona manualmente una privacidad ofrecida por la cuenta; si el contenido promociona tu negocio o una marca, indícalo en la divulgación comercial antes de publicar. Los clientes no auditados solo pueden publicar con visibilidad `SELF_ONLY`; la auditoría de TikTok es necesaria para quitar esa restricción.
-
-Las plataformas pueden revisar o rechazar aplicaciones y limitar permisos, formatos, cuotas o visibilidad. El botón de autorización solo funciona cuando la aplicación de desarrollador está configurada y aprobada para el flujo correspondiente. Al confirmar una publicación, el clip y sus metadatos salen de este equipo y se envían a la plataforma seleccionada.
-
-#### Instagram: callback HTTPS aislado
-
-El estudio local sigue en `127.0.0.1:8000`. **No apuntes el túnel a ese puerto.** La segunda aplicación solo expone el callback OAuth y el webhook de Meta, sin interfaz, biblioteca ni API de carga.
-
-1. Inicia el túnel hacia el puerto de callbacks:
+1. Inicia el túnel con `cloudflared tunnel --url http://127.0.0.1:8001` y copia la dirección HTTPS que devuelve.
+2. En PowerShell, desde el worktree, configura el servicio de Meta:
 
    ```powershell
-   cloudflared tunnel --url http://127.0.0.1:8001
+   $env:VF_ROOT = 'C:\viralclip'
+   $env:VIRALCLIP_PUBLIC_BASE_URL = 'https://TU-DIRECCION-PUBLICA'
+   & 'C:\viralclip\venv\Scripts\python.exe' -m uvicorn api:tunnel_app --app-dir app --host 127.0.0.1 --port 8001
    ```
 
-2. Define el hostname de la sesión, el mismo directorio de datos si usas `VF_ROOT` y, para webhooks, el token que tienes en Meta. Ejecuta el siguiente comando desde la raíz:
+3. Inicia o reinicia también el estudio con el mismo `VF_ROOT` y `VIRALCLIP_PUBLIC_BASE_URL` en el entorno del proceso. Registra en Meta la URL pública seguida de `/api/publishing/oauth/instagram/callback`. Al terminar, el navegador vuelve al estudio local.
+4. Si activas el webhook, su ruta es `/api/publishing/instagram/webhook`; configura `VIRALCLIP_META_WEBHOOK_VERIFY_TOKEN` en el servicio de Meta con el valor que registraste. No compartas el token ni los secretos. Si el túnel temporal cambia de dirección, actualiza ambas instancias y Meta.
 
-   ```powershell
-   $env:VIRALCLIP_PUBLIC_BASE_URL = "https://<hostname-actual>.trycloudflare.com"
-   $env:VIRALCLIP_META_WEBHOOK_VERIFY_TOKEN = "<token-generado-localmente>"
-   .\venv\Scripts\python.exe -m uvicorn api:tunnel_app --app-dir app --host 127.0.0.1 --port 8001
-   ```
+## 6. Si algo no funciona
 
-3. Inicia también el estudio local con **el mismo** `VIRALCLIP_PUBLIC_BASE_URL`. En Meta registra `https://<hostname>/api/publishing/oauth/instagram/callback`. El webhook, si lo usas, está en `https://<hostname>/api/publishing/instagram/webhook`. Mantén el navegador de autorización en este equipo: al terminar, el callback vuelve a `http://127.0.0.1:8000`.
-4. Abre el estudio por la dirección **local** para usar el Centro de publicación. Si cambia el hostname temporal, actualiza ambos procesos y el portal de Meta.
+| Lo que ves | Qué comprobar |
+| --- | --- |
+| PowerShell dice «no se reconoce» | No copies marcas de formato ni el texto anterior al comando. Para un script en la carpeta actual se usa `.` antes del nombre. En este worktree, usa el bloque del acceso directo, no el script que espera un entorno al lado. |
+| Abre, pero la biblioteca está vacía | Comprueba `workspace` en [estado local](http://127.0.0.1:8000/api/health). Para ver tus datos anteriores debe apuntar a `C:\viralclip`. |
+| El puerto 8000 ya está ocupado | Revisa si ViralClip ya está abierto. Si necesitas cambiar de versión, espera a que termine lo activo antes de cerrar la instancia. |
+| La interfaz abre, pero el análisis falla | Revisa el indicador de Ollama. El lanzador abre el estudio; no inicia Ollama por sí solo. Arranca Ollama y verifica que tenga `qwen3:8b` y `qwen2.5:7b-instruct`. |
+| El trabajo dice que no hay voz | Comprueba que la fuente tenga audio audible con diálogo. Música o ruido no bastan para crear cortes a partir del texto. |
+| La vista previa del original no abre | En la Sala de corte, pulsa **Usar vista previa compatible**. Generar esa copia para el navegador puede tardar; no es el MP4 final. |
+| El clip final tarda o falla | Prueba una exportación con calidad **Rápida**, comprueba espacio en disco y revisa el estado del trabajo. Para aislar problemas de GPU, inicia con `.
+un_ui.bat --cpu-only`. |
 
-El callback consume un estado OAuth de un solo uso; el webhook verifica un token durante el alta y la firma de Meta en cada evento. No hace falta exponer el estudio con autenticación Basic.
+## 7. Cómo está construido y qué queda por mejorar
 
-### Sala de corte
+- **Interfaz:** [app/static/](app/static) contiene las pantallas que usas en el navegador. [app/api.py](app/api.py) recibe solicitudes, administra la cola, guarda borradores, organiza la biblioteca y coordina publicaciones.
+- **Procesamiento:** [app/pipeline.py](app/pipeline.py) une los pasos. [app/transcribe.py](app/transcribe.py) usa Whisper; [app/analyze.py](app/analyze.py) consulta a Ollama, reutiliza análisis compatibles y selecciona momentos sin solapar los cortes propuestos.
+- **Edición:** [app/editorial.py](app/editorial.py) genera alternativas y señales de revisión; [app/edit.py](app/edit.py) y [app/subs.py](app/subs.py) componen el vídeo y los subtítulos. FFmpeg codifica desde el original: la copia pequeña de seguimiento no se usa como imagen final.
+- **Aprendizaje y entrega:** [app/performance.py](app/performance.py) interpreta métricas y preferencias; [app/publishing.py](app/publishing.py) comunica las subidas a cada servicio. [launch_ui.py](launch_ui.py) abre el navegador cuando el servidor está listo.
 
-La dirección editorial orienta el análisis: enseñanza práctica, historia, conversación o una selección variada. Cuando la transcripción permite otro corte sin romper una frase, la revisión muestra A/B con el texto exacto que se añade o retira. Ambas versiones se pueden reproducir desde el original antes de elegir; si no hay una alternativa clara, solo se muestra el corte propuesto.
+**Requisitos para otra instalación:** Windows, Python 3.12, FFmpeg y FFprobe disponibles desde terminal, y Ollama para seleccionar candidatos. Las dependencias fijadas están en [requirements.txt](requirements.txt); las de pruebas, en [requirements-dev.txt](requirements-dev.txt). No necesitas una GPU NVIDIA para usar la aplicación. `run_ui.bat` inicia en CPU por defecto; `--whisper-gpu` acelera solo la transcripción; `--split-gpu` permite GPU por etapas en Whisper, Ollama y el codificador; `--auto-gpu` permite además usarla para el seguimiento de personas. El acceso directo recomendado usa los valores normales del lanzador gráfico, que intenta repartir la GPU por etapas según memoria y temperatura. Si ya había una instancia abierta, mantiene el modo de esa instancia.
 
-En cada candidato puedes exportar **vertical (1080 × 1920), horizontal (1920 × 1080) o ambos**. Horizontal conserva todo el plano salvo si eliges **Llenar pantalla**, que recorta sin deformar. Usa **Regenerar** desde Trabajos para rehacer un clip antiguo sin sobrescribirlo.
-
-**Guardar borrador** conserva la versión, tiempos y ajustes sin exportar. La guía 9:16 muestra un recorte centrado orientativo; la comprobación de rostros solo toma tres muestras y no simula el seguimiento dinámico. El panel Rendimiento muestra patrones de edición respaldados por varios vídeos, no reglas obligatorias ni predicciones de viralidad.
-
-### Revisión y recuperación
-
-1. Carga el original y elige **Buscar candidatos**. Los archivos cargados quedan en `Archive/<trabajo>/`; un proceso con una ruta local no mueve el original.
-2. En **Trabajos**, abre **Revisar candidatos**. Reproduce el fragmento, ajusta sus tiempos y el encuadre, corrige texto conservando el número de palabras o deja que se generen los subtítulos al cambiar el rango.
-   El encuadre **Seguir al hablante** es opcional y experimental: compara movimiento de labios con el audio y conserva el encuadre normal si la evidencia no basta.
-3. Marca solo los clips que quieres exportar. Los demás quedan registrados como decisiones editoriales, sin render. Si la generación de un título o miniatura falla, se conserva el MP4.
-4. Tras un cierre inesperado, el servidor vuelve a poner el trabajo en cola. Las revisiones pendientes se conservan y el render reutiliza los archivos ya finalizados de la etapa de exportación. **Reintentar** utiliza la misma ejecución; **Regenerar** abre otra.
-
-Los MP4 de seguimiento se eliminan al terminar de usarlos, y las vistas previas generadas de más de siete días se limpian al iniciar. No se borran automáticamente los temporales de las versiones anteriores: podrían contener el único original de un trabajo fallido.
-
-### Medir antes de cambiar modelos
-
-Compara siempre el mismo vídeo, intervalo, perfil y modo GPU. El informe separa tiempos de transcripción, análisis, render y metadatos; **Rendimiento** muestra la aceptación editorial y la mediana hasta la primera aprobación. Usa originales variados (entrevista, monólogo, grupo, vertical y poca voz) y registra por separado caché fría y caliente. Ejecuta `python app/benchmark_render.py video.mp4 --start 10 --end 40 --framing fit` para comparar tamaños y tiempos de los perfiles sin guardar clips en la biblioteca. Para reproducir un ensayo, anota la versión de FFmpeg y los modelos; puedes fijar `VF_WHISPER_REVISION` y cambiar `VF_OLLAMA_REVISION` cuando actualices un modelo local manteniendo el mismo tag.
-
-## Requisitos
-
-- Windows
-- FFmpeg en `PATH`
-- Python 3.12 con el entorno `venv` y las dependencias de `requirements.txt` (para pruebas, `requirements-dev.txt`).
-- `VF_ROOT` permite separar los datos del código; si no se fija, se usa la raíz de este checkout.
-- NVIDIA CUDA opcional; Whisper y NVENC tienen alternativas compatibles
-- Ollama con los modelos configurados en `app/config.py`
-
-## Servicios locales
-
-```bat
-run_ui.bat
-```
-
-Versión antigua de API sin interfaz:
-
-```bat
-run_api.bat
-```
+**Balance de la revisión:** el mayor avance es que puedes revisar y corregir un corte antes de generar un MP4 y regresar a una versión anterior. El cuello de botella sigue dependiendo del vídeo y del equipo: una prueba rápida de render no mide todo el tiempo de transcripción y análisis. Para comparar perfiles con el mismo intervalo, usa [app/benchmark_render.py](app/benchmark_render.py). El seguimiento del hablante sigue siendo experimental; revisa el primer resultado cuando haya varias personas, pantallas compartidas o acción rápida. Las integraciones con redes dependen de la cuenta y sus permisos. Este examen verificó **75 pruebas locales**; no realizó publicaciones reales ni midió la precisión del seguimiento con un conjunto amplio de vídeos.
