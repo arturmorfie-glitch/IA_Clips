@@ -1,4 +1,3 @@
-import base64
 import csv
 import hashlib
 import hmac
@@ -8,15 +7,17 @@ import math
 import os
 import re
 import secrets
-import shutil
 import sqlite3
 import threading
+import subprocess
+import logging
 import time
 import traceback
 import uuid
-from contextlib import contextmanager
+from contextlib import asynccontextmanager, contextmanager
 from datetime import date, datetime
 from pathlib import Path, PurePosixPath
+from statistics import median
 from typing import Literal
 from urllib.parse import quote, urlsplit
 
@@ -27,13 +28,14 @@ from fastapi.staticfiles import StaticFiles
 from fastapi.responses import FileResponse, RedirectResponse, Response
 from pydantic import BaseModel, Field, ValidationError
 
-from config import DIRS, TOP_N
+from config import DIRS, OLLAMA_URL, QUALITY_PROFILES, TOP_N
 from performance import (
     MAX_CSV_BYTES,
     MAX_CSV_ROWS,
     PerformanceCsvError,
     SIGNAL_LABELS,
     parse_performance_csv,
+    editorial_learning_prior,
     performance_learning_prior,
     performance_summary,
 )
@@ -48,14 +50,16 @@ from hardware import (
     ollama_gpu_status_is_safe,
     whisper_gpu_status_is_safe,
 )
-from pipeline import process
+from pipeline import analyze_source, render_revision
+from storage import exclusive_lock, file_digest
+from editorial import inspect_center_crop, observed_preferences, review_variants
+from subs import caption_words
+from transcribe import read_transcript
 from publishing import (
-    GRAPH_API_VERSION,
+    CALLBACK_BASE_URL, GRAPH_API_VERSION,
     META_WEBHOOK_TOKEN_ENV,
     PROVIDERS,
     PublishingError,
-    PUBLIC_BASE_URL_ENV,
-    TUNNEL_PASSWORD_ENV,
     authorization_url,
     callback_url,
     exchange_code,
@@ -63,6 +67,7 @@ from publishing import (
     protect_json,
     unprotect_json,
     upload_video,
+    refresh_tokens, tiktok_status, instagram_status, youtube_session_status, youtube_video_id,
 )
 
 
@@ -78,8 +83,57 @@ ROOT = DIRS["Exports"].parent
 DB = ROOT / "Logs" / "viralclip.db"
 DB.parent.mkdir(parents=True, exist_ok=True)
 
-app = FastAPI(title="ViralClip Studio", version="2.0")
-queue: list[tuple[str, str]] = []
+logger = logging.getLogger(__name__)
+MAX_VIDEO_BYTES = int(os.environ.get("VF_MAX_UPLOAD_BYTES", 10 * 1024**3))
+
+@asynccontextmanager
+async def lifespan(app):
+    with exclusive_lock(DB.with_suffix(".lock")):
+        init_db()
+        prune_previews()
+        start_worker()
+        with db() as conn:
+            ids = [row["id"] for row in conn.execute(
+                "SELECT id FROM publishing_jobs WHERE status='queued'"
+            )]
+        dispatch_publications(ids)
+        yield
+
+
+app = FastAPI(title="ViralClip Studio", version="2.1", lifespan=lifespan)
+tunnel_app = FastAPI(title="ViralClip Meta callback", docs_url=None, redoc_url=None, openapi_url=None)
+
+
+class LimitUploadBody:
+    def __init__(self, app):
+        self.app = app
+
+    async def __call__(self, scope, receive, send):
+        if scope["type"] != "http" or scope["path"] != "/api/upload":
+            await self.app(scope, receive, send)
+            return
+        limit = MAX_VIDEO_BYTES + 1024 * 1024  # Multipart framing.
+        length = dict(scope["headers"]).get(b"content-length", b"")
+        if length.isdigit() and int(length) > limit:
+            await Response("Límite de carga excedido.", status_code=413)(scope, receive, send)
+            return
+        seen = 0
+
+        async def bounded_receive():
+            nonlocal seen
+            message = await receive()
+            seen += len(message.get("body", b""))
+            if seen > limit:
+                # Let Starlette close multipart files already spooled before returning.
+                from starlette.formparsers import MultiPartException
+                raise MultiPartException("Límite de carga excedido.")
+            return message
+
+        await self.app(scope, bounded_receive, send)
+
+
+app.add_middleware(LimitUploadBody)
+preview_lock = threading.Lock()
 queue_lock = threading.Lock()
 worker_running = False
 publishing_queue: list[str] = []
@@ -87,46 +141,18 @@ publishing_queue_lock = threading.Lock()
 publishing_worker_running = False
 
 
-def valid_tunnel_auth(header, password):
-    if not isinstance(header, str) or not header.startswith("Basic "):
-        return False
-    try:
-        decoded = base64.b64decode(header[6:], validate=True).decode("utf-8")
-    except (ValueError, UnicodeDecodeError):
-        return False
-    username, separator, supplied_password = decoded.partition(":")
-    return (
-        bool(separator)
-        and username == "viralclip"
-        and secrets.compare_digest(supplied_password, password)
-    )
-
-
 @app.middleware("http")
-async def protect_public_tunnel(request: Request, call_next):
-    host = urlsplit("//" + request.headers.get("host", "")).hostname
-    local_host = host in {"127.0.0.1", "localhost", "::1"}
-    tunnel_configured = bool(os.environ.get(PUBLIC_BASE_URL_ENV, "").strip())
-    if local_host and not tunnel_configured:
+async def local_studio_only(request: Request, call_next):
+    try:
+        host = urlsplit("//" + request.headers.get("host", "")).hostname
+    except ValueError:
+        return Response("Host inválido.", status_code=400)
+    if host in {"127.0.0.1", "localhost", "::1"} and request.client and request.client.host in {"127.0.0.1", "::1"}:
+        origin = request.headers.get("origin")
+        if request.method not in {"GET", "HEAD", "OPTIONS"} and origin and origin != str(request.base_url).rstrip("/"):
+            return Response("Origen no autorizado.", status_code=403)
         return await call_next(request)
-    if request.url.path in {
-        "/api/publishing/oauth/instagram/callback",
-        "/api/publishing/instagram/webhook",
-    }:
-        return await call_next(request)
-    password = os.environ.get(TUNNEL_PASSWORD_ENV, "").strip()
-    if not password:
-        return Response(
-            "ViralClip rechazó el acceso público: configura la protección del túnel.",
-            status_code=503,
-        )
-    if not valid_tunnel_auth(request.headers.get("authorization"), password):
-        return Response(
-            "Autenticación requerida.",
-            status_code=401,
-            headers={"WWW-Authenticate": 'Basic realm="ViralClip local tunnel"'},
-        )
-    return await call_next(request)
+    return Response("El estudio solo está disponible en este equipo.", status_code=403)
 
 
 def now():
@@ -149,6 +175,7 @@ def db():
 
 def init_db():
     with db() as conn:
+        conn.execute("PRAGMA journal_mode=WAL")
         conn.execute("""CREATE TABLE IF NOT EXISTS jobs (
             id TEXT PRIMARY KEY, filename TEXT, status TEXT, progress TEXT,
             result TEXT, error TEXT, source_path TEXT, clip_count INTEGER,
@@ -161,6 +188,13 @@ def init_db():
             conn.execute("ALTER TABLE jobs ADD COLUMN clip_count INTEGER")
         if "quality" not in columns:
             conn.execute("ALTER TABLE jobs ADD COLUMN quality TEXT")
+        for column, kind in (("review", "INTEGER NOT NULL DEFAULT 0"),
+                             ("analysis", "TEXT"), ("decisions", "TEXT"),
+                             ("goal", "TEXT NOT NULL DEFAULT 'balanced'"), ("review_draft", "TEXT"),
+                             ("review_version", "INTEGER NOT NULL DEFAULT 0")):
+            if column not in columns:
+                conn.execute(f"ALTER TABLE jobs ADD COLUMN {column} {kind}")
+        conn.execute("CREATE INDEX IF NOT EXISTS idx_jobs_status ON jobs(status, created_at)")
         conn.execute("""CREATE TABLE IF NOT EXISTS clip_performance (
             project TEXT NOT NULL,
             clip_file TEXT NOT NULL,
@@ -177,6 +211,19 @@ def init_db():
             updated_at TEXT NOT NULL,
             PRIMARY KEY (project, clip_file, clip_id, platform)
         )""")
+        conn.execute("""CREATE TABLE IF NOT EXISTS performance_snapshots (
+            project TEXT NOT NULL, clip_file TEXT NOT NULL, clip_id TEXT NOT NULL,
+            platform TEXT NOT NULL, measured_on TEXT NOT NULL, views INTEGER NOT NULL,
+            likes INTEGER NOT NULL, comments INTEGER NOT NULL, shares INTEGER NOT NULL,
+            saves INTEGER NOT NULL, average_watch_seconds REAL, updated_at TEXT NOT NULL,
+            PRIMARY KEY(project, clip_file, clip_id, platform, measured_on)
+        )""")
+        conn.execute("""INSERT OR IGNORE INTO performance_snapshots
+            (project, clip_file, clip_id, platform, measured_on, views, likes, comments,
+             shares, saves, average_watch_seconds, updated_at)
+            SELECT project, clip_file, clip_id, platform, measured_on, views, likes, comments,
+                   shares, saves, average_watch_seconds, updated_at
+            FROM clip_performance""")
         conn.execute("""CREATE TABLE IF NOT EXISTS publishing_config (
             platform TEXT PRIMARY KEY,
             credentials BLOB NOT NULL,
@@ -189,8 +236,10 @@ def init_db():
             privacy_options TEXT NOT NULL,
             credentials BLOB NOT NULL,
             connected_at TEXT NOT NULL,
-            expires_at INTEGER NOT NULL DEFAULT 0
+            expires_at INTEGER NOT NULL DEFAULT 0, connection_id TEXT
         )""")
+        if "connection_id" not in {row["name"] for row in conn.execute("PRAGMA table_info(publishing_accounts)")}:
+            conn.execute("ALTER TABLE publishing_accounts ADD COLUMN connection_id TEXT")
         conn.execute("""CREATE TABLE IF NOT EXISTS publishing_oauth_states (
             state TEXT PRIMARY KEY,
             platform TEXT NOT NULL,
@@ -226,27 +275,29 @@ def init_db():
                 conn.execute(
                     f"ALTER TABLE publishing_jobs ADD COLUMN {column} INTEGER NOT NULL DEFAULT 0"
                 )
+        for column, kind in (("connection_id", "TEXT"), ("file_digest", "TEXT"),
+                             ("remote_session", "BLOB"), ("published_at", "TEXT")):
+            if column not in publishing_columns:
+                conn.execute(f"ALTER TABLE publishing_jobs ADD COLUMN {column} {kind}")
+        conn.execute("UPDATE publishing_accounts SET connection_id=lower(hex(randomblob(16))) WHERE connection_id IS NULL")
+        conn.execute("""UPDATE publishing_jobs SET published_at=updated_at
+                        WHERE status='published' AND connection_id IS NULL AND published_at IS NULL""")
         conn.execute(
             "CREATE INDEX IF NOT EXISTS idx_publishing_jobs_created "
             "ON publishing_jobs(created_at DESC)"
         )
         conn.execute("""UPDATE jobs
-                        SET status='error',
-                            progress='Proceso interrumpido por reinicio del servidor',
-                            error='El servidor se reinicio antes de terminar este trabajo.',
-                            updated_at=?
-                        WHERE status IN ('running','queued')""", (now(),))
+                        SET status='queued', progress='Recuperado tras reiniciar', updated_at=?
+                        WHERE status='running'""", (now(),))
         conn.execute(
             """UPDATE publishing_jobs
                SET status='interrupted',
                    error='ViralClip se cerró durante la publicación. Verifica la plataforma antes de volver a publicar.',
                    updated_at=?
-               WHERE status IN ('queued','uploading')""",
+               WHERE status='uploading' OR (status='queued' AND connection_id IS NULL)""",
             (now(),),
         )
 
-
-init_db()
 
 
 def save_job(jid, **changes):
@@ -261,6 +312,10 @@ def job_dict(row):
     if row is None:
         return None
     item = dict(row)
+    item.pop("analysis", None)
+    item.pop("decisions", None)
+    item.pop("review_draft", None)
+    item.pop("source_path", None)
     def clean_text(value):
         if not isinstance(value, str):
             return value
@@ -304,57 +359,110 @@ def worker():
     global worker_running
     while True:
         with queue_lock:
-            if not queue:
+            with db() as conn:
+                row = conn.execute(
+                    """UPDATE jobs SET status='running', progress='Preparando trabajo', updated_at=?
+                       WHERE id=(SELECT id FROM jobs WHERE status='queued' ORDER BY created_at, rowid LIMIT 1)
+                       RETURNING *""", (now(),),
+                ).fetchone()
+            if row is None:
                 worker_running = False
                 return
-            jid, path = queue.pop(0)
-            worker_running = True
-        save_job(jid, status="running", progress="Preparando transcripción")
+        jid = row["id"]
+        update = lambda message: save_job(jid, progress=message)
         try:
-            with db() as conn:
-                row = conn.execute("SELECT clip_count, quality FROM jobs WHERE id=?", (jid,)).fetchone()
-            clip_count = (row["clip_count"] or TOP_N) if row else TOP_N
-            quality = (row["quality"] or "ultra") if row else "ultra"
-            project = re.sub(r"[^\w\-]+", "_", Path(path).stem)
-            try:
-                learning_prior = performance_learning_prior(
-                    current_performance_records(exclude_project=project)
-                )
-            except (OSError, sqlite3.Error, json.JSONDecodeError) as exc:
-                print(f"No se pudo cargar ViralLoop; se usará la selección base: {exc}")
-                learning_prior = {}
-            result = process(path, progress=lambda message: save_job(jid, progress=message),
-                             max_clips=int(clip_count), quality=quality,
-                             performance_prior=learning_prior)
-            with db() as conn:
-                conn.execute("DELETE FROM clip_performance WHERE project = ?", (result["video"],))
-            save_job(jid, status="done", progress="Completado", result=result)
+            source = resolve_job_source(row)
+            if row["analysis"]:
+                analysis = json.loads(row["analysis"])
+            else:
+                analysis = analyze_source(source, row["clip_count"] or TOP_N, update,
+                                          lambda source_id: learning_prior(source, source_id), goal=row["goal"])
+                save_job(jid, analysis=analysis, source_path=str(source))
+
+            if row["review"] and row["decisions"] is None and analysis["candidates"]:
+                save_job(jid, status="review", progress="Candidatos listos para revisar")
+                continue
+            if row["decisions"] is None:
+                clips = analysis["candidates"]
+            else:
+                clips = json.loads(row["decisions"])["approved"]
+            if clips:
+                quality = row["quality"] if row["quality"] in QUALITY_PROFILES else "ultra"
+                result = render_revision(source, jid, analysis, clips, update, quality)
+            else:
+                result = {key: analysis[key] for key in ("clips", "requested_clips", "selection_note", "stage_seconds")}
+                if row["decisions"] is not None:
+                    result["selection_note"] = "No se aprobó ningún candidato."
+            save_job(jid, status="done", progress="Completado", result=result, error=None)
         except Exception as exc:
-            detail = str(exc).strip() or exc.__class__.__name__
-            save_job(jid, status="error", progress=detail,
+            logger.exception("Falló el trabajo %s", jid)
+            save_job(jid, status="error", progress=str(exc).strip() or type(exc).__name__,
                      error=traceback.format_exc()[-4000:])
 
 
-def enqueue(jid, path, clip_count=TOP_N, quality="ultra"):
+def start_worker():
     global worker_running
+    with queue_lock:
+        if worker_running:
+            return
+        worker_running = True
+        threading.Thread(target=worker, daemon=True, name="viralclip-processing").start()
+
+
+def enqueue(jid, path, clip_count=TOP_N, quality="ultra", review=False, goal="balanced"):
     with db() as conn:
         conn.execute("""INSERT INTO jobs
-        (id, filename, status, progress, result, error, source_path, clip_count, quality, created_at, updated_at)
-        VALUES (?, ?, 'queued', 'En cola', NULL, NULL, ?, ?, ?, ?, ?)""",
-        (jid, Path(path).name, str(path), clip_count, quality, now(), now()))
-    with queue_lock:
-        queue.append((jid, str(path)))
-        start_worker = not worker_running
-        if start_worker:
-            worker_running = True
-    if start_worker:
-        threading.Thread(target=worker, daemon=True).start()
+        (id, filename, status, progress, source_path, clip_count, quality, review, goal, created_at, updated_at)
+        VALUES (?, ?, 'queued', 'En cola', ?, ?, ?, ?, ?, ?, ?)""",
+        (jid, Path(path).name, str(path), clip_count, quality, int(review), goal, now(), now()))
+    start_worker()
+
+
+def resolve_job_source(row):
+    location = Path(row["source_path"]) if row["source_path"] else None
+    if location is not None and location.is_file():
+        return location
+    filename = Path(row["filename"]).name
+    for directory in ("Archive", "Incoming"):
+        source = DIRS[directory] / filename
+        if source.is_file():
+            return source
+    matches = sorted(DIRS["Processing"].glob(f"*/{filename}"))
+    if len(matches) == 1 and matches[0].is_file():
+        return matches[0]
+    raise FileNotFoundError("No se encontró el archivo original del trabajo.")
+
+
+Quality = Literal["fast", "balanced", "ultra"]
+
+
+EditorialGoal = Literal["balanced", "teach", "story", "discussion", "portfolio"]
 
 
 class ProcessRequest(BaseModel):
     path: str = Field(min_length=1)
     clip_count: int = Field(default=TOP_N, ge=1, le=8)
-    quality: str = Field(default="ultra")
+    quality: Quality = "ultra"
+    review: bool = False
+    goal: EditorialGoal = "balanced"
+
+
+class CandidateDecision(BaseModel):
+    candidate_id: str
+    variant_id: Literal["original", "extend_end", "tighten_start"] = "original"
+    approved: bool = True
+    start: float | None = Field(default=None, ge=0, allow_inf_nan=False)
+    end: float | None = Field(default=None, gt=0, allow_inf_nan=False)
+    title: str | None = Field(default=None, min_length=1, max_length=120)
+    captions: str | None = Field(default=None, max_length=5000)
+    framing: Literal["auto", "fit", "speaker", "fill"] = "auto"
+    orientation: Literal["vertical", "horizontal", "both"] = "vertical"
+    reason: str = Field(default="", max_length=250)
+
+
+class ReviewRequest(BaseModel):
+    version: int | None = Field(default=None, ge=0)
+    decisions: list[CandidateDecision] = Field(min_length=1, max_length=8)
 
 
 class PerformanceRequest(BaseModel):
@@ -371,12 +479,22 @@ class PerformanceRequest(BaseModel):
     average_watch_seconds: float | None = Field(default=None, ge=0, le=86_400)
 
 
+@app.get("/api/health")
+def health():
+    return {"workspace": str(ROOT), "service": "viralclip"}
+
+
+def queued_jobs():
+    with db() as conn:
+        return conn.execute("SELECT count(*) FROM jobs WHERE status='queued'").fetchone()[0]
+
+
 @app.get("/api/status")
 def status():
     ollama = False
     models = []
     try:
-        response = requests.get("http://127.0.0.1:11434/api/tags", timeout=2)
+        response = requests.get(OLLAMA_URL.rsplit("/", 1)[0] + "/tags", timeout=2)
         ollama = response.ok
         if response.ok:
             models = [item["name"] for item in response.json().get("models", [])]
@@ -411,37 +529,52 @@ def status():
         "gpu_mode": gpu_mode,
         "ollama": ollama,
         "models": models,
-        "queue": len(queue),
+        "queue": queued_jobs(),
         "workspace": str(ROOT),
     }
 
 
 @app.post("/api/process")
 def submit(body: ProcessRequest):
-    source = Path(body.path)
+    source = Path(body.path).resolve()
     if not source.is_file():
         raise HTTPException(404, "El archivo indicado no existe")
     jid = uuid.uuid4().hex[:12]
-    enqueue(jid, str(source), body.clip_count, body.quality)
+    enqueue(jid, source, body.clip_count, body.quality, body.review, body.goal)
     return {"job": jid}
 
 
 @app.post("/api/upload")
-async def upload(file: UploadFile = File(...), clip_count: int = Form(5), quality: str = Form("ultra")):
-    if not file.filename:
-        raise HTTPException(400, "Archivo sin nombre")
-    suffix = Path(file.filename).suffix.lower()
-    if suffix not in {".mp4", ".mov", ".mkv", ".avi", ".webm", ".m4v"}:
+def upload(file: UploadFile = File(...), clip_count: int = Form(TOP_N, ge=1, le=8),
+           quality: Quality = Form("ultra"), review: bool = Form(False),
+           goal: EditorialGoal = Form("balanced")):
+    filename = Path(file.filename or "").name
+    if Path(filename).suffix.lower() not in {".mp4", ".mov", ".mkv", ".avi", ".webm", ".m4v"}:
         raise HTTPException(400, "Formato de vídeo no admitido")
-    name = f"{uuid.uuid4().hex[:8]}_{Path(file.filename).name}"
-    destination = DIRS["Incoming"] / name
-    with destination.open("wb") as target:
-        shutil.copyfileobj(file.file, target)
-    if clip_count not in range(1, 9):
-        raise HTTPException(400, "La cantidad de clips debe estar entre 1 y 8")
+    if file.size is not None and not 0 < file.size <= MAX_VIDEO_BYTES:
+        raise HTTPException(413, "El vídeo está vacío o excede el límite de carga.")
     jid = uuid.uuid4().hex[:12]
-    enqueue(jid, str(destination), clip_count, quality)
-    return {"job": jid, "filename": file.filename}
+    source_dir = DIRS["Archive"] / jid
+    source_dir.mkdir()
+    destination = source_dir / filename
+    temporary = source_dir / ".upload"
+    written = 0
+    try:
+        with temporary.open("xb") as target:
+            while chunk := file.file.read(1024 * 1024):
+                written += len(chunk)
+                if written > MAX_VIDEO_BYTES:
+                    raise HTTPException(413, "El vídeo excede el límite de carga.")
+                target.write(chunk)
+        if not written:
+            raise HTTPException(400, "El vídeo está vacío.")
+        temporary.rename(destination)
+    except Exception:
+        temporary.unlink(missing_ok=True)
+        source_dir.rmdir()
+        raise
+    enqueue(jid, destination, clip_count, quality, review, goal)
+    return {"job": jid, "filename": filename}
 
 
 @app.get("/api/jobs")
@@ -461,34 +594,212 @@ def get_job(jid: str):
     return item
 
 
-@app.post("/api/jobs/{jid}/retry")
-def retry_job(jid: str):
+def job_row(jid):
     with db() as conn:
         row = conn.execute("SELECT * FROM jobs WHERE id=?", (jid,)).fetchone()
     if row is None:
         raise HTTPException(404, "Trabajo no encontrado")
-    source = Path(row["source_path"]) if row["source_path"] else None
-    if source is None or not source.is_file():
-        source = DIRS["Incoming"] / row["filename"]
-    if not source.is_file():
-        matches = list(DIRS["Processing"].glob(f"**/{row['filename']}"))
-        if matches:
-            source = matches[0]
-    if not source.is_file():
-        archived = DIRS["Archive"] / row["filename"]
-        if archived.is_file():
-            source = archived
-    if not source.is_file():
-        raise HTTPException(404, "No se encontro el archivo original para reintentar")
-    new_jid = uuid.uuid4().hex[:12]
-    enqueue(new_jid, str(source), row["clip_count"] or TOP_N, row["quality"] or "ultra")
-    return {"job": new_jid}
+    return row
+
+
+@app.post("/api/jobs/{jid}/retry")
+def retry_job(jid: str, review: bool = False):
+    row = job_row(jid)
+    if row["status"] == "error":
+        with db() as conn:
+            changed = conn.execute(
+                """UPDATE jobs SET status='queued', progress='En cola', error=NULL, updated_at=?
+                   WHERE id=? AND status='error'""", (now(), jid),
+            ).rowcount
+        if changed:
+            start_worker()
+            return {"job": jid}
+    if row["status"] == "done":
+        try:
+            source = resolve_job_source(row)
+        except FileNotFoundError as exc:
+            raise HTTPException(404, str(exc)) from exc
+        new_jid = uuid.uuid4().hex[:12]
+        enqueue(new_jid, source, row["clip_count"] or TOP_N, row["quality"] or "ultra", review or row["review"], row["goal"])
+        return {"job": new_jid}
+    raise HTTPException(409, "El trabajo ya está activo o pendiente de revisión.")
+
+
+def load_review_analysis(row):
+    analysis = json.loads(row["analysis"])
+    if any("variants" not in candidate for candidate in analysis["candidates"]):
+        transcript = read_transcript(analysis["source_id"], analysis.get("transcript_key"))
+        if transcript:
+            segments = transcript["segments"]
+            words = [word for segment in segments for word in segment["words"]]
+            for candidate in analysis["candidates"]:
+                if "variants" not in candidate:
+                    candidate["variants"] = review_variants(candidate, segments, words)
+    return analysis
+
+
+@app.get("/api/jobs/{jid}/review")
+def get_review(jid: str):
+    row = job_row(jid)
+    if row["status"] != "review":
+        raise HTTPException(409, "El trabajo no está pendiente de revisión.")
+    analysis = load_review_analysis(row)
+    analysis["draft"] = json.loads(row["review_draft"]) if row["review_draft"] else []
+    analysis["version"] = row["review_version"]
+    analysis["preferences"] = observed_preferences(reviewed_sources(exclude_source=analysis["source_id"]))
+    return analysis
+
+
+def candidate_choices(analysis, body):
+    candidates = {candidate["candidate_id"]: candidate for candidate in analysis["candidates"]}
+    if {item.candidate_id for item in body.decisions} != candidates.keys() or len(body.decisions) != len(candidates):
+        raise HTTPException(400, "Marca cada candidato una sola vez.")
+    for decision in body.decisions:
+        candidate = candidates[decision.candidate_id]
+        variants = candidate.get("variants") or [{**candidate, "id": "original"}]
+        variant = next((option for option in variants if option["id"] == decision.variant_id), None)
+        if variant is None:
+            raise HTTPException(400, "Esa versión no existe para este candidato.")
+        start = variant["start"] if decision.start is None else decision.start
+        end = variant["end"] if decision.end is None else decision.end
+        if decision.approved and (end > analysis["speech_end"] + 0.5 or not 1 <= end - start <= 85):
+            raise HTTPException(400, "Selecciona un rango válido de 1 a 85 segundos dentro del vídeo.")
+        yield decision, candidate, start, end
+
+
+@app.get("/api/jobs/{jid}/review/framing")
+def check_review_framing(jid: str, start: float = Query(ge=0, allow_inf_nan=False),
+                         end: float = Query(gt=0, allow_inf_nan=False)):
+    row = job_row(jid)
+    if row["status"] != "review":
+        raise HTTPException(409, "El trabajo no está pendiente de revisión.")
+    if not 1 <= end - start <= 85 or end > json.loads(row["analysis"])["speech_end"] + 0.5:
+        raise HTTPException(400, "Selecciona un intervalo válido para comprobar el encuadre.")
+    try:
+        source = resolve_job_source(row)
+    except FileNotFoundError as exc:
+        raise HTTPException(404, str(exc)) from exc
+    return inspect_center_crop(source, start, end)
+
+
+@app.put("/api/jobs/{jid}/review/draft")
+def save_review_draft(jid: str, body: ReviewRequest):
+    row = job_row(jid)
+    if row["status"] != "review" or body.version != row["review_version"]:
+        raise HTTPException(409, "La revisión cambió en otra ventana. Vuelve a abrirla.")
+    analysis = load_review_analysis(row)
+    list(candidate_choices(analysis, body))
+    with db() as conn:
+        changed = conn.execute(
+            """UPDATE jobs SET review_draft=?, review_version=review_version+1, updated_at=?
+               WHERE id=? AND status='review' AND review_version=?""",
+            (json.dumps([item.model_dump() for item in body.decisions], ensure_ascii=False),
+             now(), jid, body.version),
+        ).rowcount
+    if not changed:
+        raise HTTPException(409, "La revisión cambió en otra ventana. Vuelve a abrirla.")
+    return {"version": body.version + 1}
+
+
+def prune_previews():
+    cache = DIRS["Processing"] / "Previews"
+    cutoff = time.time() - 7 * 86400
+    for path in cache.glob("*.mp4"):
+        if not re.fullmatch(r"[a-f0-9]{64}(?:\.partial)?\.mp4", path.name):
+            continue
+        try:
+            if path.stat().st_mtime < cutoff:
+                path.unlink()
+        except OSError:
+            pass  # The preview may still be open; retry next start.
+
+
+@app.get("/api/jobs/{jid}/preview")
+def get_preview(jid: str, proxy: bool = False):
+    row = job_row(jid)
+    if row["status"] != "review":
+        raise HTTPException(409, "La vista previa solo está disponible durante la revisión.")
+    try:
+        source = resolve_job_source(row)
+    except FileNotFoundError as exc:
+        raise HTTPException(404, str(exc)) from exc
+    if not proxy and source.suffix.lower() in {".mp4", ".webm", ".m4v"}:
+        return FileResponse(source)
+    source_id = json.loads(row["analysis"])["source_id"]
+    cache = DIRS["Processing"] / "Previews"
+    cache.mkdir(exist_ok=True)
+    preview = cache / f"{source_id}.mp4"
+    with preview_lock:
+        if not preview.is_file():
+            temporary = preview.with_suffix(".partial.mp4")
+            try:
+                subprocess.run(
+                    ["ffmpeg", "-nostdin", "-y", "-i", str(source), "-map", "0:v:0", "-map", "0:a:0?",
+                     "-vf", "scale=-2:480", "-c:v", "libx264", "-preset", "ultrafast",
+                     "-crf", "26", "-pix_fmt", "yuv420p", "-c:a", "aac",
+                     "-movflags", "+faststart", str(temporary)],
+                    stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, timeout=1800, check=True,
+                )
+                temporary.replace(preview)
+            except (OSError, subprocess.SubprocessError) as exc:
+                raise HTTPException(422, "No se pudo generar una vista previa compatible.") from exc
+            finally:
+                temporary.unlink(missing_ok=True)
+    return FileResponse(preview, media_type="video/mp4")
+
+
+@app.post("/api/jobs/{jid}/review")
+def approve_review(jid: str, body: ReviewRequest):
+    row = job_row(jid)
+    if row["status"] != "review":
+        raise HTTPException(409, "La revisión ya no está pendiente.")
+    analysis = load_review_analysis(row)
+    approved, feedback = [], []
+    for decision, candidate, start, end in candidate_choices(analysis, body):
+        entry = {"candidate_id": decision.candidate_id, "approved": decision.approved,
+                 "reason": decision.reason.strip()}
+        feedback.append(entry)
+        if not decision.approved:
+            continue
+        entry["edit"] = {"variant_id": decision.variant_id,
+                         "start_delta": round(start - candidate["start"], 3),
+                         "end_delta": round(end - candidate["end"], 3),
+                         "framing": decision.framing, "captions_edited": decision.captions is not None}
+        if decision.captions is not None:
+            transcript = read_transcript(analysis["source_id"], analysis.get("transcript_key"))
+            if transcript is None:
+                raise HTTPException(409, "La transcripción guardada no está disponible para corregir subtítulos.")
+            words = [word for segment in transcript["segments"] for word in segment["words"]]
+            if len(decision.captions.split()) != len(caption_words(words, start, end)):
+                raise HTTPException(400, "Para conservar la sincronía, corrige palabras sin agregar ni quitar ninguna.")
+        title = (decision.title or candidate["title"]).strip() or candidate["title"]
+        entry["edit"]["title_edited"] = title != candidate["title"]
+        approved.append({key: value for key, value in candidate.items() if key not in {"variants", "words", "transcript"}} |
+                        {"start": start, "end": end, "title": title,
+                         "title_edited": title != candidate["title"], "captions": decision.captions,
+                         "framing": decision.framing, "orientation": decision.orientation})
+    elapsed = (datetime.now() - datetime.fromisoformat(row["created_at"])).total_seconds()
+    with db() as conn:
+        changed = conn.execute(
+            """UPDATE jobs SET decisions=?, review_draft=NULL, status='queued', progress='Exportación en cola', updated_at=?
+               WHERE id=? AND status='review' AND review_version=?""",
+            (json.dumps({"approved": approved, "feedback": feedback,
+                         "seconds_to_decision": max(elapsed, 0)}, ensure_ascii=False), now(), jid,
+             row["review_version"] if body.version is None else body.version),
+        ).rowcount
+    if not changed:
+        raise HTTPException(409, "La revisión ya se guardó.")
+    start_worker()
+    return {"job": jid, "approved": len(approved)}
 
 
 @app.get("/api/library")
 def library():
     items = []
-    for report in sorted(DIRS["Exports"].glob("*/report.json"), reverse=True):
+    reports = DIRS["Exports"].glob("*/report.json")
+    for report in sorted(reports, reverse=True):
+        if report.parent.name.startswith("."):
+            continue
         try:
             data = json.loads(report.read_text(encoding="utf-8"))
         except (json.JSONDecodeError, OSError):
@@ -506,7 +817,9 @@ def library():
                     ensure_ascii=False, separators=(",", ":"),
                 )
                 clip_id = "legacy-" + hashlib.sha256(legacy_key.encode("utf-8")).hexdigest()[:20]
-            thumbnail = filename.rsplit(".", 1)[0] + ".jpg" if filename and "." in filename else None
+            thumbnail = PurePosixPath(filename).with_suffix(".jpg").as_posix()
+            if not (project / thumbnail).is_file():
+                thumbnail = None
             clips.append({
                 **clip,
                 "clip_id": clip_id,
@@ -518,8 +831,9 @@ def library():
                       "clips": clips, "seconds": data.get("seconds", 0),
                       "requested_clips": data.get("requested_clips"),
                       "selection_note": data.get("selection_note"),
-                      "stage_seconds": data.get("stage_seconds", {})})
-    return items
+                      "stage_seconds": data.get("stage_seconds", {}),
+                      "exported_at": data.get("exported_at"), "source_id": data.get("source_id")})
+    return sorted(items, key=lambda item: item.get("exported_at") or "", reverse=True)
 
 
 def performance_clip_path(project, clip_file):
@@ -533,7 +847,7 @@ def performance_clip_path(project, clip_file):
 
     exports_root = DIRS["Exports"].resolve()
     project_dir = (exports_root / project).resolve()
-    if project_dir.parent != exports_root:
+    if project_dir.parent != exports_root or project.startswith("."):
         raise HTTPException(400, "Nombre de proyecto inválido")
     clip_path = project_dir.joinpath(*relative_path.parts).resolve()
     if project_dir not in clip_path.parents:
@@ -608,6 +922,7 @@ def available_performance_clips():
                 "clip_id": clip["clip_id"],
                 "title": clip.get("title") or clip["file"],
                 "source_filename": project_data["source_filename"],
+                "source_id": project_data.get("source_id"),
                 "duration_seconds": round(duration, 1) if duration else None,
                 "score": score,
                 "signals": signals,
@@ -615,17 +930,40 @@ def available_performance_clips():
     return clips
 
 
-def current_performance_records(clips=None, exclude_project=None):
+def current_performance_records(clips=None, exclude_project=None, exclude_filename=None,
+                                exclude_source=None, comparable_only=False):
     clips = available_performance_clips() if clips is None else clips
     clip_index = {
         (clip["project"], clip["clip_file"], clip["clip_id"]): clip
         for clip in clips
         if clip["project"] != exclude_project
+        and (not exclude_source or clip["source_id"] != exclude_source)
+        and (clip["source_id"] or clip["source_filename"] != exclude_filename)
     }
     with db() as conn:
-        rows = conn.execute(
-            "SELECT * FROM clip_performance ORDER BY measured_on DESC, updated_at DESC"
-        ).fetchall()
+        if comparable_only:
+            rows = conn.execute("""
+                WITH published AS (
+                  SELECT project, clip_file, clip_id,
+                         CASE platform WHEN 'youtube' THEN 'youtube_shorts'
+                                       WHEN 'instagram' THEN 'instagram_reels' ELSE platform END AS platform,
+                         MIN(published_at) AS published_at
+                  FROM publishing_jobs WHERE status='published' AND published_at IS NOT NULL
+                  GROUP BY project, clip_file, clip_id, platform HAVING COUNT(*)=1
+                ), comparable AS (
+                  SELECT s.*, ROW_NUMBER() OVER (
+                    PARTITION BY s.project, s.clip_file, s.clip_id, s.platform
+                    ORDER BY ABS(julianday(s.measured_on)-julianday(date(p.published_at))-7), s.measured_on DESC
+                  ) AS preference
+                  FROM performance_snapshots AS s JOIN published AS p
+                  USING(project, clip_file, clip_id, platform)
+                  WHERE julianday(s.measured_on)-julianday(date(p.published_at)) BETWEEN 5 AND 9
+                ) SELECT * FROM comparable WHERE preference=1
+            """).fetchall()
+        else:
+            rows = conn.execute(
+                "SELECT * FROM clip_performance ORDER BY measured_on DESC, updated_at DESC"
+            ).fetchall()
 
     records = []
     for row in rows:
@@ -654,6 +992,40 @@ def current_performance_records(clips=None, exclude_project=None):
     return records
 
 
+def reviewed_sources(exclude_source=None):
+    with db() as conn:
+        rows = conn.execute(
+            """SELECT analysis, decisions, created_at, updated_at FROM jobs
+               WHERE decisions IS NOT NULL AND analysis IS NOT NULL ORDER BY rowid DESC"""
+        ).fetchall()
+    by_source = {}
+    for row in rows:
+        analysis, decisions = json.loads(row["analysis"]), json.loads(row["decisions"])
+        if analysis["source_id"] != exclude_source:
+            by_source.setdefault(analysis["source_id"], (analysis, decisions))
+    return list(by_source.values())
+
+
+def learning_prior(source, source_id):
+    try:
+        records = current_performance_records(exclude_filename=source.name, exclude_source=source_id,
+                                              comparable_only=True)
+        cohorts = {}
+        for platform in ("tiktok", "youtube_shorts", "instagram_reels"):
+            for key, observation in performance_learning_prior(
+                [record for record in records if record["platform"] == platform]
+            ).items():
+                cohorts.setdefault(key, []).append(observation)
+        prior = {
+            key: min(group, key=lambda item: item["strength"])
+            for key, group in cohorts.items() if len({item["direction"] for item in group}) == 1
+        }
+        return {**editorial_learning_prior(reviewed_sources(source_id)), **prior}
+    except (OSError, sqlite3.Error, ValueError):
+        logger.warning("No se pudo cargar el historial de aprendizaje.")
+        return {}
+
+
 def save_performance_entry(conn, entry):
     key = (entry["project"], entry["clip_file"], entry["clip_id"], entry["platform"])
     exists = conn.execute(
@@ -661,6 +1033,18 @@ def save_performance_entry(conn, entry):
            WHERE project=? AND clip_file=? AND clip_id=? AND platform=?""",
         key,
     ).fetchone() is not None
+    conn.execute(
+        """INSERT INTO performance_snapshots
+           (project, clip_file, clip_id, platform, measured_on, views, likes, comments, shares, saves,
+            average_watch_seconds, updated_at)
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+           ON CONFLICT(project, clip_file, clip_id, platform, measured_on) DO UPDATE SET
+              views=excluded.views, likes=excluded.likes, comments=excluded.comments,
+              shares=excluded.shares, saves=excluded.saves,
+              average_watch_seconds=excluded.average_watch_seconds, updated_at=excluded.updated_at""",
+        (*key, entry["measured_on"].isoformat(), entry["views"], entry["likes"], entry["comments"],
+         entry["shares"], entry["saves"], entry["average_watch_seconds"], now()),
+    )
     conn.execute(
         """INSERT INTO clip_performance
            (project, clip_file, clip_id, platform, measured_on, views, likes,
@@ -674,7 +1058,8 @@ def save_performance_entry(conn, entry):
              shares=excluded.shares,
              saves=excluded.saves,
              average_watch_seconds=excluded.average_watch_seconds,
-             updated_at=excluded.updated_at""",
+             updated_at=excluded.updated_at
+           WHERE excluded.measured_on >= clip_performance.measured_on""",
         (*key, entry["measured_on"].isoformat(), entry["views"], entry["likes"],
          entry["comments"], entry["shares"], entry["saves"],
          entry["average_watch_seconds"], now()),
@@ -698,7 +1083,15 @@ PERFORMANCE_CSV_COLUMNS = [
 def get_performance():
     clips = available_performance_clips()
     records = current_performance_records(clips)
+    reviews = reviewed_sources()
+    accepted = sum(len(decisions["approved"]) for _, decisions in reviews)
+    candidates = sum(len(decisions["feedback"]) for _, decisions in reviews)
+    elapsed = [decisions["seconds_to_decision"] for _, decisions in reviews
+               if decisions.get("seconds_to_decision") is not None and decisions["approved"]]
     return {
+        "editorial": {"sources": len(reviews), "accepted": accepted, "candidates": candidates,
+                      "median_seconds_to_approval": round(median(elapsed)) if elapsed else None,
+                      "preferences": observed_preferences(reviews)},
         "summary": performance_summary(records),
         "clips": clips,
         "records": records[:100],
@@ -735,6 +1128,7 @@ class PublishRequest(BaseModel):
     brand_content_toggle: bool = False
     brand_organic_toggle: bool = False
     confirmed: Literal[True]
+    connections: dict[str, str] = Field(default_factory=dict)
 
 
 def publishing_credentials(platform):
@@ -756,6 +1150,11 @@ def publishing_account(platform):
 
 def publishing_job_dict(row):
     item = dict(row)
+    pending = item["status"] in {"uncertain", "interrupted"}
+    item["can_reconcile"] = bool(item.pop("remote_session", None)) and pending
+    item["can_close_unconfirmed"] = pending and bool(item["connection_id"])
+    item.pop("file_digest", None)
+    item.pop("connection_id", None)
     item["platform_label"] = PUBLISHING_LABELS[item["platform"]]
     return item
 
@@ -770,9 +1169,10 @@ def get_publishing():
                 "account_id": row["account_id"],
                 "privacy_options": json.loads(row["privacy_options"]),
                 "connected_at": row["connected_at"],
+                "connection_id": row["connection_id"],
             }
             for row in conn.execute(
-                "SELECT platform, username, account_id, privacy_options, connected_at "
+                "SELECT platform, username, account_id, privacy_options, connected_at, connection_id "
                 "FROM publishing_accounts"
             ).fetchall()
         }
@@ -912,13 +1312,15 @@ def complete_publishing_oauth(
         raise HTTPException(400, "La plataforma no devolvió un código de autorización.")
     with db() as conn:
         row = conn.execute(
-            "SELECT verifier, created_at FROM publishing_oauth_states WHERE state=? AND platform=?",
+            "DELETE FROM publishing_oauth_states WHERE state=? AND platform=? RETURNING verifier, created_at",
             (state, platform),
         ).fetchone()
         if row is None or int(time.time()) - row["created_at"] > 600:
-            conn.execute("DELETE FROM publishing_oauth_states WHERE state=?", (state,))
-            raise HTTPException(400, "La autorización expiró o no coincide. Vuelve a conectar la cuenta.")
-        conn.execute("DELETE FROM publishing_oauth_states WHERE state=?", (state,))
+            expired = True
+        else:
+            expired = False
+    if expired:
+        raise HTTPException(400, "La autorización expiró o no coincide. Vuelve a conectar la cuenta.")
     try:
         verifier = unprotect_json(row["verifier"])["verifier"]
         credentials = publishing_credentials(platform)
@@ -933,12 +1335,13 @@ def complete_publishing_oauth(
         with db() as conn:
             conn.execute(
                 """INSERT INTO publishing_accounts
-                   (platform, account_id, username, privacy_options, credentials, connected_at, expires_at)
-                   VALUES (?, ?, ?, ?, ?, ?, ?)
+                   (platform, account_id, username, privacy_options, credentials, connected_at, expires_at, connection_id)
+                   VALUES (?, ?, ?, ?, ?, ?, ?, ?)
                    ON CONFLICT(platform) DO UPDATE SET
                      account_id=excluded.account_id, username=excluded.username,
                      privacy_options=excluded.privacy_options, credentials=excluded.credentials,
-                     connected_at=excluded.connected_at, expires_at=excluded.expires_at""",
+                     connected_at=excluded.connected_at, expires_at=excluded.expires_at,
+                     connection_id=excluded.connection_id""",
                 (
                     platform,
                     account_id,
@@ -946,7 +1349,7 @@ def complete_publishing_oauth(
                     json.dumps(account.get("privacy_options", [])),
                     protect_json(account),
                     now(),
-                    int(account.get("expires_at", 0)),
+                    int(account.get("expires_at", 0)), uuid.uuid4().hex,
                 ),
             )
     except requests.RequestException:
@@ -967,6 +1370,13 @@ def complete_publishing_oauth(
     )
 
 
+@tunnel_app.get("/api/publishing/oauth/instagram/callback")
+def meta_oauth_callback(state: str, code: str | None = None, error: str | None = None):
+    result = complete_publishing_oauth("instagram", state, code, error)
+    return RedirectResponse(CALLBACK_BASE_URL + result.headers["location"], status_code=303)
+
+
+@tunnel_app.get("/api/publishing/instagram/webhook")
 @app.get("/api/publishing/instagram/webhook")
 def verify_instagram_webhook(
     mode: str | None = Query(default=None, alias="hub.mode"),
@@ -986,16 +1396,42 @@ def verify_instagram_webhook(
     return Response(content=challenge, media_type="text/plain")
 
 
+@tunnel_app.post("/api/publishing/instagram/webhook")
 @app.post("/api/publishing/instagram/webhook")
 async def receive_instagram_webhook(request: Request):
     credentials = publishing_credentials("instagram")
     if credentials is None or not credentials.get("app_secret"):
         raise HTTPException(503, "Configura primero la aplicación de Meta en ViralClip.")
     signature = request.headers.get("x-hub-signature-256", "")
-    body = await request.body()
+    body = bytearray()
+    async for chunk in request.stream():
+        if len(body) + len(chunk) > 1024 * 1024:
+            raise HTTPException(413, "Evento demasiado grande.")
+        body.extend(chunk)
     if not valid_meta_webhook_signature(signature, body, credentials["app_secret"]):
         raise HTTPException(403, "Firma del webhook de Meta no válida.")
     return {"received": True}
+
+
+def publication_context(row):
+    account = publishing_account(row["platform"])
+    if not account or not row["connection_id"] or row["connection_id"] != account["connection_id"]:
+        raise PublishingError("La cuenta aprobada ya no está conectada. Revisa y autoriza de nuevo.")
+    credentials = publishing_credentials(row["platform"])
+    if credentials is None:
+        raise PublishingError("Las credenciales de desarrollador ya no están configuradas.")
+    original = unprotect_json(account["credentials"])
+    token = refresh_tokens(row["platform"], credentials, original)
+    if token is not original:
+        with db() as conn:
+            changed = conn.execute(
+                """UPDATE publishing_accounts SET credentials=?, expires_at=?
+                   WHERE platform=? AND connection_id=?""",
+                (protect_json(token), int(token["expires_at"]), row["platform"], row["connection_id"]),
+            ).rowcount
+        if not changed:
+            raise PublishingError("La cuenta cambió durante la renovación del permiso.")
+    return credentials, token
 
 
 def publishing_worker():
@@ -1007,24 +1443,17 @@ def publishing_worker():
                 return
             job_id = publishing_queue.pop(0)
             publishing_worker_running = True
+        attempted = False
         try:
             with db() as conn:
-                row = conn.execute(
-                    "SELECT * FROM publishing_jobs WHERE id=?",
-                    (job_id,),
-                ).fetchone()
-                account_row = conn.execute(
-                    "SELECT credentials FROM publishing_accounts WHERE platform=?",
-                    (row["platform"],),
-                ).fetchone() if row else None
-            if row is None or account_row is None:
-                raise PublishingError("La cuenta ya no está conectada.")
+                row = conn.execute("SELECT * FROM publishing_jobs WHERE id=? AND status='queued'", (job_id,)).fetchone()
+            if row is None:
+                continue
             clip = current_performance_clip(row["project"], row["clip_file"], row["clip_id"])
             _, _, clip_path = performance_clip_path(row["project"], row["clip_file"])
-            credentials = publishing_credentials(row["platform"])
-            if credentials is None:
-                raise PublishingError("Las credenciales de desarrollador ya no están configuradas.")
-            token = unprotect_json(account_row["credentials"])
+            if file_digest(clip_path) != row["file_digest"]:
+                raise PublishingError("El archivo cambió después de aprobarse. Revisa la versión antes de publicar.")
+            credentials, token = publication_context(row)
             start, end = clip.get("start"), clip.get("end")
             duration = (
                 end - start
@@ -1045,7 +1474,8 @@ def publishing_worker():
             if row["platform"] == "instagram" and clip_path.stat().st_size > 300 * 1024 * 1024:
                 raise PublishingError("Instagram Reels no acepta este archivo: supera el límite de 300 MB.")
             save_publishing_job(job_id, status="uploading", error=None)
-            remote_id, refreshed_token = upload_video(
+            attempted = True
+            remote_id, _ = upload_video(
                 row["platform"],
                 credentials,
                 token,
@@ -1055,26 +1485,93 @@ def publishing_worker():
                 row["privacy"],
                 brand_content_toggle=bool(row["brand_content_toggle"]),
                 brand_organic_toggle=bool(row["brand_organic_toggle"]),
+                checkpoint=lambda session: save_publishing_job(job_id, remote_session=protect_json(session)),
+                session=unprotect_json(row["remote_session"]) if row["remote_session"] else None,
             )
-            with db() as conn:
-                conn.execute(
-                    """UPDATE publishing_accounts SET credentials=?, expires_at=?
-                       WHERE platform=?""",
-                    (
-                        protect_json(refreshed_token),
-                        int(refreshed_token.get("expires_at", 0)),
-                        row["platform"],
-                    ),
-                )
-            save_publishing_job(job_id, status="published", remote_id=remote_id, error=None)
+            save_publishing_job(job_id, status="published", remote_id=remote_id, error=None, remote_session=None, published_at=now())
         except Exception as exc:
-            detail = (
-                "Error de conexión con la plataforma. Verifica la cuenta antes de reintentar."
-                if isinstance(exc, requests.RequestException)
-                else str(exc).strip() or exc.__class__.__name__
-            )
-            print(f"Falló publicación {job_id}: {detail}")
-            save_publishing_job(job_id, status="failed", error=detail[:1000])
+            with db() as conn:
+                state = conn.execute("SELECT remote_session FROM publishing_jobs WHERE id=?", (job_id,)).fetchone()
+            uncertain = bool(state and state["remote_session"]) or (attempted and isinstance(exc, requests.RequestException))
+            detail = ("No hay confirmación remota. Verifica el estado antes de volver a enviar."
+                      if uncertain else str(exc).strip() or type(exc).__name__)
+            logger.warning("Publicación %s: %s", job_id, type(exc).__name__)
+            save_publishing_job(job_id, status="uncertain" if uncertain else "failed", error=detail[:1000])
+
+
+def dispatch_publications(ids):
+    global publishing_worker_running
+    if not ids:
+        return
+    with publishing_queue_lock:
+        publishing_queue.extend(ids)
+        if publishing_worker_running:
+            return
+        publishing_worker_running = True
+        threading.Thread(target=publishing_worker, daemon=True).start()
+
+
+@app.post("/api/publishing/jobs/{job_id}/reconcile")
+def reconcile_publication(job_id: str, resume_youtube: bool = False):
+    with db() as conn:
+        row = conn.execute("SELECT * FROM publishing_jobs WHERE id=?", (job_id,)).fetchone()
+    if not row or row["status"] not in {"uncertain", "interrupted"} or not row["remote_session"]:
+        raise HTTPException(409, "No hay una sesión pendiente que se pueda verificar.")
+    try:
+        _, token = publication_context(row)
+        session = unprotect_json(row["remote_session"])
+        platform = row["platform"]
+        outcome, remote_id = "uncertain", None
+        if platform == "tiktok":
+            state = tiktok_status(token, session["id"])
+            if state == "PUBLISH_COMPLETE":
+                outcome, remote_id = "published", session["id"]
+            elif state == "FAILED":
+                outcome = "failed"
+        elif platform == "instagram":
+            state = instagram_status(token, session["id"], session["version"])
+            if state == "PUBLISHED":
+                outcome = "published"
+            elif state in {"ERROR", "EXPIRED"}:
+                outcome = "failed"
+        else:
+            response = youtube_session_status(session["url"], session["size"])
+            if response.status_code in (200, 201):
+                outcome, remote_id = "published", youtube_video_id(response)
+            elif response.status_code == 308 and resume_youtube:
+                outcome = "queued"
+    except (PublishingError, OSError, KeyError, ValueError) as exc:
+        raise HTTPException(409, "No se pudo verificar la entrega con la cuenta original.") from exc
+    with db() as conn:
+        changed = conn.execute(
+            """UPDATE publishing_jobs SET status=?, remote_id=?, error=?, updated_at=?,
+                                           published_at=COALESCE(published_at, ?)
+               WHERE id=? AND status=?""",
+            (outcome, remote_id, None if outcome in {"published", "queued"} else
+             "La plataforma no confirmó una publicación.", now(), None, job_id, row["status"]),
+        ).rowcount
+    if not changed:
+        raise HTTPException(409, "El estado ya cambió. Actualiza el historial.")
+    if outcome == "queued":
+        dispatch_publications([job_id])
+    return {"status": outcome}
+
+
+class CloseUnconfirmed(BaseModel):
+    verified_absent: Literal[True]
+
+
+@app.post("/api/publishing/jobs/{job_id}/close-unconfirmed")
+def close_unconfirmed(job_id: str, body: CloseUnconfirmed):
+    with db() as conn:
+        changed = conn.execute(
+            """UPDATE publishing_jobs SET status='failed', error=?, updated_at=?
+               WHERE id=? AND status IN ('uncertain','interrupted')""",
+            ("El usuario verificó que no se publicó.", now(), job_id),
+        ).rowcount
+    if not changed:
+        raise HTTPException(409, "La entrega ya no está pendiente.")
+    return {"status": "failed"}
 
 
 def save_publishing_job(job_id, **changes):
@@ -1089,7 +1586,6 @@ def save_publishing_job(job_id, **changes):
 
 @app.post("/api/publishing/publish")
 def publish_approved_clip(body: PublishRequest):
-    global publishing_worker_running
     try:
         uuid.UUID(body.request_id)
     except ValueError as exc:
@@ -1103,10 +1599,9 @@ def publish_approved_clip(body: PublishRequest):
         and "tiktok" not in body.platforms
     ):
         raise HTTPException(400, "Las opciones de divulgación comercial solo aplican a TikTok.")
-    try:
-        current_performance_clip(body.project, body.clip_file, body.clip_id)
-    except HTTPException:
-        raise
+    current_performance_clip(body.project, body.clip_file, body.clip_id)
+    _, relative_file, path = performance_clip_path(body.project, body.clip_file)
+    digest = file_digest(path)
 
     accounts = {}
     for platform in body.platforms:
@@ -1125,9 +1620,12 @@ def publish_approved_clip(body: PublishRequest):
                 400,
                 "TikTok no permite marcar contenido de marca como privado. Elige otra privacidad.",
             )
-        accounts[platform] = privacy
+        accounts[platform] = (privacy, account["connection_id"])
+        if platform in body.connections and body.connections[platform] != account["connection_id"]:
+            raise HTTPException(409, "La cuenta cambió. Revisa el destino antes de confirmar.")
 
     with db() as conn:
+        conn.execute("BEGIN IMMEDIATE")
         existing = conn.execute(
             "SELECT * FROM publishing_jobs WHERE request_id=? ORDER BY platform",
             (body.request_id,),
@@ -1138,11 +1636,11 @@ def publish_approved_clip(body: PublishRequest):
                 {row["platform"] for row in existing} != expected
                 or any(
                     row["project"] != body.project
-                    or row["clip_file"] != body.clip_file
+                    or row["clip_file"] != relative_file.as_posix()
                     or row["clip_id"] != body.clip_id
-                    or row["title"] != body.title
-                    or row["caption"] != body.caption
-                    or row["privacy"] != accounts[row["platform"]]
+                    or row["title"] != body.title.strip()
+                    or row["caption"] != body.caption.strip()
+                    or row["privacy"] != accounts[row["platform"]][0]
                     or bool(row["brand_content_toggle"]) != (
                         body.brand_content_toggle if row["platform"] == "tiktok" else False
                     )
@@ -1155,11 +1653,19 @@ def publish_approved_clip(body: PublishRequest):
                 raise HTTPException(409, "Este identificador ya se usó con otra publicación.")
             return {"jobs": [row["id"] for row in existing], "approved": True}
 
-        for platform in body.platforms:
+        for platform, (privacy, connection_id) in accounts.items():
+            current = conn.execute("SELECT connection_id FROM publishing_accounts WHERE platform=?", (platform,)).fetchone()
+            if not current or connection_id != current["connection_id"]:
+                raise HTTPException(409, "La cuenta cambió. Revisa el destino antes de confirmar.")
+            if connection_id is None:  # Upgrade a legacy connection before binding the approval.
+                connection_id = uuid.uuid4().hex
+                conn.execute("UPDATE publishing_accounts SET connection_id=? WHERE platform=?", (connection_id, platform))
+                accounts[platform] = (privacy, connection_id)
             active = conn.execute(
                 """SELECT 1 FROM publishing_jobs
                    WHERE project=? AND clip_file=? AND clip_id=? AND platform=?
-                     AND status IN ('queued','uploading')
+                     AND (status IN ('queued','uploading','uncertain')
+                          OR (status='interrupted' AND connection_id IS NOT NULL))
                    LIMIT 1""",
                 (body.project, body.clip_file, body.clip_id, platform),
             ).fetchone()
@@ -1176,8 +1682,8 @@ def publish_approved_clip(body: PublishRequest):
                 """INSERT INTO publishing_jobs
                    (id, request_id, platform, project, clip_file, clip_id, title, caption,
                     privacy, status, created_at, updated_at,
-                    brand_content_toggle, brand_organic_toggle)
-                   VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'queued', ?, ?, ?, ?)""",
+                    brand_content_toggle, brand_organic_toggle, connection_id, file_digest)
+                   VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'queued', ?, ?, ?, ?, ?, ?)""",
                 (
                     job_id,
                     body.request_id,
@@ -1187,21 +1693,16 @@ def publish_approved_clip(body: PublishRequest):
                     body.clip_id,
                     body.title.strip(),
                     body.caption.strip(),
-                    accounts[platform],
+                    accounts[platform][0],
                     now(),
                     now(),
                     int(body.brand_content_toggle if platform == "tiktok" else False),
                     int(body.brand_organic_toggle if platform == "tiktok" else False),
+                    accounts[platform][1], digest,
                 ),
             )
             created.append(job_id)
-    with publishing_queue_lock:
-        publishing_queue.extend(created)
-        start_worker = not publishing_worker_running
-        if start_worker:
-            publishing_worker_running = True
-    if start_worker:
-        threading.Thread(target=publishing_worker, daemon=True).start()
+    dispatch_publications(created)
     return {"jobs": created, "approved": True}
 
 
@@ -1284,7 +1785,7 @@ def delete_library_clip(project: str, filename: str):
 
     exports_root = DIRS["Exports"].resolve()
     project_dir = (exports_root / project).resolve()
-    if project_dir.parent != exports_root:
+    if project_dir.parent != exports_root or project.startswith("."):
         raise HTTPException(400, "Nombre inválido")
 
     relative_path = Path(filename)
@@ -1315,6 +1816,14 @@ def delete_library_clip(project: str, filename: str):
         if active_job:
             raise HTTPException(409, "Espera a que termine el reprocesamiento antes de eliminar clips")
 
+    with db() as conn:
+        delivery = conn.execute(
+            """SELECT 1 FROM publishing_jobs WHERE project=? AND clip_file=?
+               AND status IN ('queued','uploading','uncertain') LIMIT 1""",
+            (project, relative_path.as_posix()),
+        ).fetchone()
+    if delivery:
+        raise HTTPException(409, "Resuelve la entrega pendiente antes de eliminar el archivo.")
     matching = [item for item in items if isinstance(item, dict) and item.get("file") == relative_path.as_posix()]
     if not matching:
         raise HTTPException(404, "El clip no pertenece a este proyecto")
@@ -1329,16 +1838,9 @@ def delete_library_clip(project: str, filename: str):
         for asset in (clip_path, clip_path.with_suffix(".jpg"), clip_path.with_suffix(".json")):
             asset.unlink(missing_ok=True)
         temporary_report.replace(report_path)
-        with db() as conn:
-            conn.execute(
-                "DELETE FROM clip_performance WHERE project=? AND clip_file=?",
-                (project, relative_path.as_posix()),
-            )
     except OSError as exc:
         temporary_report.unlink(missing_ok=True)
         raise HTTPException(500, f"No se pudo completar la eliminación del clip: {exc}") from exc
-    except sqlite3.Error as exc:
-        raise HTTPException(500, "Clip eliminado, pero no se pudieron limpiar sus métricas guardadas") from exc
 
     return {"deleted": relative_path.as_posix(), "remaining_clips": len(updated_items)}
 
@@ -1350,7 +1852,7 @@ def media(project: str, filename: str):
         raise HTTPException(400, "Nombre inválido")
     exports_root = DIRS["Exports"].resolve()
     project_dir = (exports_root / project).resolve()
-    if project_dir.parent != exports_root:
+    if project_dir.parent != exports_root or project.startswith("."):
         raise HTTPException(400, "Nombre inválido")
     relative_path = Path(filename)
     if relative_path.is_absolute() or ".." in relative_path.parts:

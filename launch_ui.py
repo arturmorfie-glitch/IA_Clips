@@ -14,18 +14,28 @@ from urllib.request import urlopen
 
 ROOT = Path(__file__).resolve().parent
 APP_DIR = ROOT / "app"
-PYTHON = ROOT / "venv" / "Scripts" / "python.exe"
+PYTHON = Path(os.environ.get("VF_PYTHON", ROOT / "venv" / "Scripts" / "python.exe")).resolve()
+DATA_ROOT = Path(os.environ.get("VF_ROOT", ROOT)).resolve()
 URL = "http://127.0.0.1:8000"
 STARTUP_TIMEOUT_SECONDS = 60
 
 
 def show_error(message):
-    ctypes.windll.user32.MessageBoxW(None, message, "ViralClip Studio", 0x10)
+    if "--console" in sys.argv:
+        print(message, file=sys.stderr)
+    else:
+        ctypes.windll.user32.MessageBoxW(None, message, "ViralClip Studio", 0x10)
+
+
+def open_ready_studio():
+    if "--console" in sys.argv:
+        print(f"ViralClip listo en {URL} | datos: {DATA_ROOT}")
+    webbrowser.open(URL)
 
 
 def get_running_status():
     try:
-        with urlopen(f"{URL}/api/status", timeout=2) as response:
+        with urlopen(f"{URL}/api/health", timeout=2) as response:
             status = json.load(response)
     except (OSError, URLError, TimeoutError, json.JSONDecodeError):
         return None
@@ -34,7 +44,7 @@ def get_running_status():
     if not workspace:
         return None
     try:
-        if Path(workspace).resolve() == ROOT:
+        if status.get("service") == "viralclip" and Path(workspace).resolve() == DATA_ROOT:
             return status
     except OSError:
         return None
@@ -48,7 +58,7 @@ def port_is_open():
 
 
 def acquire_startup_lock():
-    lock_path = ROOT / "Logs" / "launcher.lock"
+    lock_path = DATA_ROOT / "Logs" / "launcher.lock"
     lock_path.parent.mkdir(parents=True, exist_ok=True)
     lock_file = lock_path.open("a+b")
     lock_file.seek(0, os.SEEK_END)
@@ -103,7 +113,7 @@ def open_app():
 
     try:
         if get_running_status():
-            webbrowser.open(URL)
+            open_ready_studio()
             return 0
 
         if port_is_open():
@@ -114,13 +124,14 @@ def open_app():
             )
             return 1
 
-        log_path = ROOT / "Logs" / "viralclip-launcher.log"
+        log_path = DATA_ROOT / "Logs" / "viralclip-launcher.log"
         environment = os.environ.copy()
-        environment["VF_CPU_ONLY"] = "1"
+        environment.setdefault("VF_CPU_ONLY", "1")
         environment.setdefault("VF_WHISPER_GPU", "1")
         environment.setdefault("VF_OLLAMA_GPU", "1")
         environment.setdefault("VF_NVENC_GPU", "1")
         environment["PYTHONUNBUFFERED"] = "1"
+        environment["PYTHONDONTWRITEBYTECODE"] = "1"
 
         try:
             log_file = log_path.open("ab")
@@ -160,7 +171,7 @@ def open_app():
                 return 1
 
             if get_running_status():
-                webbrowser.open(URL)
+                open_ready_studio()
                 return 0
 
             time.sleep(0.5)

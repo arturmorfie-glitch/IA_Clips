@@ -10,6 +10,8 @@ En PowerShell o CMD, desde la carpeta del proyecto:
 .\run_ui.bat
 ```
 
+Si inicias desde un worktree de Git sin entorno propio, el lanzador de Windows reutiliza el entorno virtual del checkout principal. Los datos siguen en el worktree, salvo que definas `VF_ROOT`. También puedes señalar un intérprete existente con `VF_PYTHON`.
+
 Para abrir ViralClip con doble clic y sin dejar una ventana de terminal, ejecuta una vez `create_desktop_shortcut.ps1`. Se creará **ViralClip Studio** en el Escritorio. El acceso directo permite compartir la GPU por etapas: Whisper para transcribir, hasta 22 capas de Ollama durante el análisis y NVENC durante el render. Ollama solo inicia en GPU con al menos 6,5 GB libres y mantiene una reserva runtime de 1,5 GB; YOLO y la generación de metadatos permanecen en CPU. El servidor comprueba temperatura, memoria y utilización antes de iniciar cada etapa; si no hay margen, usa CPU. Los errores HTTP de Ollama se reintentan en CPU y un fallo de NVENC vuelve a x264. Espera a que responda y abre el navegador; si ya está activo, abre la instancia existente. Los mensajes de inicio quedan en `Logs/viralclip-launcher.log`.
 
 El acceso directo usa el modo GPU por etapas. Para mantener todo en CPU:
@@ -82,7 +84,7 @@ El encuadre se adapta al contenido: si no hay exactamente una persona en al meno
 
 El render final usa una compresión de mayor calidad (x264 CRF 15 en CPU o NVENC CQ 17 con un máximo de 24 Mbps) y una nitidez menos agresiva para reducir artefactos visibles. Esto puede aumentar el tamaño de los MP4; no añade inferencias ni pasos de IA. Los clips se siguen exportando a 1080×1920 y hasta 30 FPS.
 
-Los clips nuevos se guardan en `Exports/<vídeo>/Clip_01/`, `Clip_02/`, etc.; los archivos creados por versiones anteriores siguen visibles en la biblioteca. El historial ahora muestra el tiempo total y los tiempos medidos de transcripción, análisis, render y metadatos.
+Los clips aprobados se guardan en una revisión nueva bajo `Exports/<vídeo>-<ejecución>/`. Una regeneración no reemplaza archivos ni métricas de una revisión anterior. La revisión aparece en la biblioteca solo después de terminar la exportación; los informes antiguos siguen siendo legibles.
 
 El modo CPU-only aplica al proceso iniciado por el lanzador; no cambia permanentemente Windows ni el entorno virtual. El modo GPU automático también respeta los límites preventivos de telemetría, pero esos límites no pueden detectar todos los fallos del controlador. Cuando Uvicorn indique que el servidor está listo, abre `http://127.0.0.1:8000`.
 
@@ -91,7 +93,7 @@ Si el puerto 8000 ya está ocupado, el lanzador no inicia una segunda API. Abre 
 La interfaz permite:
 
 - cargar o arrastrar vídeos
-- iniciar trabajos desde el navegador
+- buscar candidatos, ajustar los cortes y elegir qué clips exportar sin volver a analizar
 - seguir el estado de la cola
 - explorar clips y miniaturas
 - abrir o descargar los MP4 exportados
@@ -103,13 +105,13 @@ La interfaz permite:
 
 La sección **Rendimiento** guarda las métricas en `Logs/viralclip.db`. Registra el último total acumulado de cada clip por plataforma. Si vuelves a guardar la misma combinación de clip y plataforma, sus valores se actualizan, evitando sumar snapshots repetidos.
 
-La plantilla CSV descarga una fila identificada para cada clip disponible. Conserva las columnas `project`, `clip_file` y `clip_id`, indica la plataforma (`tiktok`, `instagram_reels`, `youtube_shorts` u `other`) y la fecha como `YYYY-MM-DD`; completa reproducciones e interacciones, y agrega `average_watch_seconds` cuando la plataforma lo proporcione. La retención se calcula comparando ese promedio con la duración del clip. Las comparaciones requieren al menos seis clips con señales y retención; son patrones descriptivos, no garantías ni pruebas de causalidad.
+La plantilla CSV descarga una fila identificada para cada clip disponible. Conserva las columnas `project`, `clip_file` y `clip_id`, indica la plataforma (`tiktok`, `instagram_reels`, `youtube_shorts` u `other`) y la fecha como `YYYY-MM-DD`; completa reproducciones e interacciones, y agrega `average_watch_seconds` cuando la plataforma lo proporcione. La retención se calcula comparando ese promedio con la duración del clip. Cada fecha de medición queda guardada; importar un día anterior no rebaja los totales actuales. Las comparaciones son descriptivas, no pruebas de causalidad.
 
-Cuando una señal muestra una diferencia de retención de al menos cinco puntos, con tres o más clips y 300 reproducciones por grupo, ViralLoop la usa para ajustar suavemente el orden de los candidatos futuros. El ajuste total se limita a ±3 puntos y solo afecta candidatos que ya superaron los filtros existentes de contexto, duración y calidad; no agrega clips ni relaja esos filtros. Al volver a procesar un proyecto, sus métricas anteriores se excluyen del aprendizaje de ese mismo proyecto.
+El orden de candidatos se ajusta ligeramente a partir de tus decisiones editoriales cuando hay suficiente evidencia en vídeos distintos. Si hay datos de retención con fecha de publicación conocida, el aprendizaje compara mediciones de la primera semana **dentro de cada plataforma** y no usa señales contradictorias. Nunca relaja los filtros de calidad ni usa las métricas de versiones de la misma fuente al regenerarla.
 
 ### Centro de publicación
 
-El panel **Rendimiento → Centro de publicación** permite conectar cuentas mediante OAuth, elegir un clip, revisar su título y descripción, seleccionar destinos y privacidad y autorizar cada subida explícitamente. No hay publicación automática ni programación. La cola conserva el estado local y evita iniciar dos subidas simultáneas del mismo clip al mismo destino. Si se interrumpe una subida, revisa la cuenta en la plataforma antes de volver a intentarlo para no duplicar una publicación que la plataforma quizá ya recibió.
+El panel **Rendimiento → Centro de publicación** permite conectar cuentas mediante OAuth, elegir un clip, revisar su título y descripción, seleccionar destinos y privacidad y autorizar cada subida explícitamente. No hay publicación automática ni programación. La aprobación fija una conexión OAuth y el hash del archivo. Volver a conectar una cuenta invalida las aprobaciones pendientes para la conexión anterior. Ante una interrupción, usa **Verificar estado**; si YouTube conserva la sesión, puedes reanudar esa misma subida. TikTok e Instagram se consultan sin volver a enviar el vídeo. Si ya no se puede consultar, confirma manualmente el resultado en la cuenta original antes de cerrar la entrega como no publicada.
 
 Antes de conectar una cuenta, crea una aplicación en el portal de desarrolladores de cada plataforma y guarda sus credenciales en el panel. Para YouTube y TikTok registra el callback local exacto mostrado allí. Para Instagram, configura el túnel HTTPS y registra el callback público descrito abajo. No compartas los secretos de desarrollador ni tokens. ViralClip los protege localmente con Windows DPAPI y no los devuelve a la interfaz.
 
@@ -119,38 +121,57 @@ Antes de conectar una cuenta, crea una aplicación en el portal de desarrollador
 
 Las plataformas pueden revisar o rechazar aplicaciones y limitar permisos, formatos, cuotas o visibilidad. El botón de autorización solo funciona cuando la aplicación de desarrollador está configurada y aprobada para el flujo correspondiente. Al confirmar una publicación, el clip y sus metadatos salen de este equipo y se envían a la plataforma seleccionada.
 
-#### Prueba temporal de Instagram con HTTPS
+#### Instagram: callback HTTPS aislado
 
-Facebook Login for Business necesita una URL pública HTTPS para el callback. Para una prueba temporal puedes usar Cloudflare Quick Tunnel; el hostname aleatorio es temporal y puede cambiar cada vez que reinicies el túnel. Mantén ViralClip actualizado y no publiques el hostname hasta que el túnel y la contraseña de acceso estén configurados.
+El estudio local sigue en `127.0.0.1:8000`. **No apuntes el túnel a ese puerto.** La segunda aplicación solo expone el callback OAuth y el webhook de Meta, sin interfaz, biblioteca ni API de carga.
 
-1. En una terminal, inicia el túnel hacia el servidor local:
+1. Inicia el túnel hacia el puerto de callbacks:
 
    ```powershell
-   cloudflared tunnel --url http://127.0.0.1:8000
+   cloudflared tunnel --url http://127.0.0.1:8001
    ```
 
-2. Copia el hostname `https://...trycloudflare.com` que imprime `cloudflared`. En otra terminal, define las variables antes de iniciar `run_ui.bat`:
+2. Define el hostname de la sesión, el mismo directorio de datos si usas `VF_ROOT` y, para webhooks, el token que tienes en Meta. Ejecuta el siguiente comando desde la raíz:
 
    ```powershell
    $env:VIRALCLIP_PUBLIC_BASE_URL = "https://<hostname-actual>.trycloudflare.com"
-   $env:VIRALCLIP_ACCESS_PASSWORD = "<contraseña-larga-generada-localmente>"
-   $env:VIRALCLIP_META_WEBHOOK_VERIFY_TOKEN = "<token-distinto-generado-localmente>"
-   .\run_ui.bat
+   $env:VIRALCLIP_META_WEBHOOK_VERIFY_TOKEN = "<token-generado-localmente>"
+   .\venv\Scripts\python.exe -m uvicorn api:tunnel_app --app-dir app --host 127.0.0.1 --port 8001
    ```
 
-   Genera los dos valores secretos localmente, por ejemplo con `python -c "import secrets; print(secrets.token_urlsafe(32))"`. No los pegues en chats, capturas ni repositorios. El usuario para el diálogo de autenticación Basic de ViralClip es `viralclip`; usa como contraseña el valor de `VIRALCLIP_ACCESS_PASSWORD`.
+3. Inicia también el estudio local con **el mismo** `VIRALCLIP_PUBLIC_BASE_URL`. En Meta registra `https://<hostname>/api/publishing/oauth/instagram/callback`. El webhook, si lo usas, está en `https://<hostname>/api/publishing/instagram/webhook`. Mantén el navegador de autorización en este equipo: al terminar, el callback vuelve a `http://127.0.0.1:8000`.
+4. Abre el estudio por la dirección **local** para usar el Centro de publicación. Si cambia el hostname temporal, actualiza ambos procesos y el portal de Meta.
 
-3. En Meta configura Facebook Login for Business y registra `https://<hostname-actual>.trycloudflare.com/api/publishing/oauth/instagram/callback` como URI de redirección válida. En ViralClip, guarda el App ID, App Secret y Configuration ID de Facebook Login for Business.
-4. Si configuras webhooks de Instagram, usa `https://<hostname-actual>.trycloudflare.com/api/publishing/instagram/webhook` y el valor local de `VIRALCLIP_META_WEBHOOK_VERIFY_TOKEN` para la verificación. El endpoint rechaza firmas inválidas y no almacena los eventos.
-5. Abre ViralClip por la URL HTTPS del túnel; el navegador pedirá autenticación. No cierres las dos terminales durante la prueba. Si cambia el hostname, actualiza la variable local, el callback y el webhook en Meta.
+El callback consume un estado OAuth de un solo uso; el webhook verifica un token durante el alta y la firma de Meta en cada evento. No hace falta exponer el estudio con autenticación Basic.
 
-La autenticación Basic protege el sitio público y sus API; solo se dejan sin ese desafío el callback OAuth (protegido por estado de un solo uso) y el webhook (protegido por token de verificación y firma HMAC de Meta). No configures un túnel sin contraseña. Quick Tunnel sirve para pruebas, no como despliegue permanente; para uso continuo utiliza un dominio y un túnel administrado por ti.
+### Sala de corte
+
+La dirección editorial orienta el análisis: enseñanza práctica, historia, conversación o una selección variada. Cuando la transcripción permite otro corte sin romper una frase, la revisión muestra A/B con el texto exacto que se añade o retira. Ambas versiones se pueden reproducir desde el original antes de elegir; si no hay una alternativa clara, solo se muestra el corte propuesto.
+
+En cada candidato puedes exportar **vertical (1080 × 1920), horizontal (1920 × 1080) o ambos**. Horizontal conserva todo el plano salvo si eliges **Llenar pantalla**, que recorta sin deformar. Usa **Regenerar** desde Trabajos para rehacer un clip antiguo sin sobrescribirlo.
+
+**Guardar borrador** conserva la versión, tiempos y ajustes sin exportar. La guía 9:16 muestra un recorte centrado orientativo; la comprobación de rostros solo toma tres muestras y no simula el seguimiento dinámico. El panel Rendimiento muestra patrones de edición respaldados por varios vídeos, no reglas obligatorias ni predicciones de viralidad.
+
+### Revisión y recuperación
+
+1. Carga el original y elige **Buscar candidatos**. Los archivos cargados quedan en `Archive/<trabajo>/`; un proceso con una ruta local no mueve el original.
+2. En **Trabajos**, abre **Revisar candidatos**. Reproduce el fragmento, ajusta sus tiempos y el encuadre, corrige texto conservando el número de palabras o deja que se generen los subtítulos al cambiar el rango.
+   El encuadre **Seguir al hablante** es opcional y experimental: compara movimiento de labios con el audio y conserva el encuadre normal si la evidencia no basta.
+3. Marca solo los clips que quieres exportar. Los demás quedan registrados como decisiones editoriales, sin render. Si la generación de un título o miniatura falla, se conserva el MP4.
+4. Tras un cierre inesperado, el servidor vuelve a poner el trabajo en cola. Las revisiones pendientes se conservan y el render reutiliza los archivos ya finalizados de la etapa de exportación. **Reintentar** utiliza la misma ejecución; **Regenerar** abre otra.
+
+Los MP4 de seguimiento se eliminan al terminar de usarlos, y las vistas previas generadas de más de siete días se limpian al iniciar. No se borran automáticamente los temporales de las versiones anteriores: podrían contener el único original de un trabajo fallido.
+
+### Medir antes de cambiar modelos
+
+Compara siempre el mismo vídeo, intervalo, perfil y modo GPU. El informe separa tiempos de transcripción, análisis, render y metadatos; **Rendimiento** muestra la aceptación editorial y la mediana hasta la primera aprobación. Usa originales variados (entrevista, monólogo, grupo, vertical y poca voz) y registra por separado caché fría y caliente. Ejecuta `python app/benchmark_render.py video.mp4 --start 10 --end 40 --framing fit` para comparar tamaños y tiempos de los perfiles sin guardar clips en la biblioteca. Para reproducir un ensayo, anota la versión de FFmpeg y los modelos; puedes fijar `VF_WHISPER_REVISION` y cambiar `VF_OLLAMA_REVISION` cuando actualices un modelo local manteniendo el mismo tag.
 
 ## Requisitos
 
 - Windows
 - FFmpeg en `PATH`
-- Python 3.12 con el entorno `venv`
+- Python 3.12 con el entorno `venv` y las dependencias de `requirements.txt` (para pruebas, `requirements-dev.txt`).
+- `VF_ROOT` permite separar los datos del código; si no se fija, se usa la raíz de este checkout.
 - NVIDIA CUDA opcional; Whisper y NVENC tienen alternativas compatibles
 - Ollama con los modelos configurados en `app/config.py`
 

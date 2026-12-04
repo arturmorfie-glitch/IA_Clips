@@ -1,5 +1,8 @@
-import hashlib, json, math, re, requests, tempfile
+import hashlib, json, logging, math, os, re, requests, tempfile
+from bisect import bisect_right
 from pathlib import Path
+
+from editorial import GOALS
 from config import *
 from performance import MAX_LEARNING_ADJUSTMENT
 from hardware import (
@@ -10,6 +13,7 @@ from hardware import (
 )
 
 ANALYSIS_CACHE_VERSION = 2
+logger = logging.getLogger(__name__)
 
 SCHEMA = {"type":"object","properties":{"clips":{"type":"array","items":{"type":"object",
   "properties":{"start":{"type":"number"},"end":{"type":"number"},"title":{"type":"string"},
@@ -62,9 +66,9 @@ def chat(prompt, fmt=None, temp=0.2, gpu_state=None):
         payload = response.json()
         if "error" in payload:
             raise RuntimeError(f"Ollama fallo en CPU: {payload['error']}")
-        return payload["message"]["content"]
+        return logged_content(payload, "cpu-fallback")
 
-    content = payload["message"]["content"]
+    content = logged_content(payload, "gpu" if use_gpu else "cpu")
     if use_gpu and not ollama_gpu_resources_are_safe(gpu_status()):
         print("Ollama completo la peticion, pero el margen de GPU bajo; el resto del analisis seguira en CPU.")
         gpu_state["enabled"] = False
@@ -72,11 +76,26 @@ def chat(prompt, fmt=None, temp=0.2, gpu_state=None):
         release_ollama_models((LLM_MODEL,), OLLAMA_URL)
     return content
 
+def logged_content(payload, device):
+    logger.info(
+        "Ollama %s: prompt_tokens=%s generated_tokens=%s load_ns=%s eval_ns=%s",
+        device, payload.get("prompt_eval_count"), payload.get("eval_count"),
+        payload.get("load_duration"), payload.get("eval_duration"),
+    )
+    return payload["message"]["content"]
+
+
 def windows(segs, size=480, overlap=90):
-    t, end = 0, segs[-1]["end"]
-    while t < end:
-        yield [s for s in segs if t <= s["start"] < t + size]
-        t += size - overlap
+    starts = [segment["start"] for segment in segs]
+    left = right = 0
+    for t in range(0, math.ceil(segs[-1]["end"]), size - overlap):
+        while left < len(starts) and starts[left] < t:
+            left += 1
+        right = max(left, right)
+        while right < len(starts) and starts[right] < t + size:
+            right += 1
+        yield segs[left:right]
+
 
 def fmt_segs(segs):
     return "\n".join(f"[{s['start']:.1f}-{s['end']:.1f}] {s['text']}" for s in segs)
@@ -140,42 +159,41 @@ def learning_adjustment(candidate, prior):
 
 def choose_candidates(candidates, top_n, performance_prior=None):
     prior = performance_prior if isinstance(performance_prior, dict) else {}
-    ranked = sorted(
-        candidates,
-        key=lambda candidate: (
-            candidate["score"] + learning_adjustment(candidate, prior),
-            candidate["score"],
-        ),
-        reverse=True,
-    )
-    chosen = []
-    for minimum_score in (MIN_SCORE, MIN_FALLBACK_SCORE):
-        for candidate in ranked:
-            if candidate["score"] < minimum_score:
-                continue
-            if all(
-                candidate["end"] <= item["start"] or candidate["start"] >= item["end"]
-                for item in chosen
-            ):
-                chosen.append(candidate)
-            if len(chosen) == top_n:
-                break
-        if len(chosen) == top_n:
-            break
-    return chosen
+    ordered = sorted((clip for clip in candidates if clip["score"] >= MIN_FALLBACK_SCORE),
+                     key=lambda clip: clip["end"])
+    ends = [clip["end"] for clip in ordered]
+    ranks = [clip["score"] + learning_adjustment(clip, prior) for clip in ordered]
+    # Maximize the number of strong clips first; use reserves for remaining slots.
+    empty = ((0, 0, 0.0), ())
+    table = [[empty] * (top_n + 1)]
+    for i, clip in enumerate(ordered):
+        predecessor = bisect_right(ends, clip["start"], hi=i)
+        row = [empty]
+        for limit in range(1, top_n + 1):
+            (strong, count, score), chosen = table[predecessor][limit - 1]
+            take = ((strong + int(clip["score"] >= MIN_SCORE), count + 1, score + ranks[i]),
+                    (*chosen, i))
+            skip = table[i][limit]
+            row.append(take if take[0] > skip[0] else skip)
+        table.append(row)
+    return [ordered[i] for i in sorted(table[-1][-1][1],
+                                       key=lambda i: (ordered[i]["score"] >= MIN_SCORE, ranks[i]),
+                                       reverse=True)]
 
 
-def analysis_cache_path(data, top_n, use_gpu=False):
+def analysis_cache_path(data, top_n, use_gpu=False, editorial=False, goal="balanced"):
     digest = hashlib.sha256()
     settings = {
         "version": ANALYSIS_CACHE_VERSION,
         "language": data.get("language"),
         "model": LLM_MODEL,
+        "model_revision": os.environ.get("VF_OLLAMA_REVISION"),
         "ollama_gpu_options": ollama_gpu_options(use_gpu),
         "num_ctx": 16384,
         "summary_temperature": 0.2,
         "selection_temperature": 0.3,
         "top_n": top_n,
+        "single_pass_short": editorial,
         "prompt": PROMPT,
         "schema": SCHEMA,
         "min_sec": MIN_SEC,
@@ -188,6 +206,8 @@ def analysis_cache_path(data, top_n, use_gpu=False):
         "window_size": 480,
         "window_overlap": 90,
     }
+    if goal != "balanced":
+        settings["creative_direction"] = GOALS[goal]
     digest.update(json.dumps(settings, ensure_ascii=False, sort_keys=True, separators=(",", ":")).encode("utf-8"))
     for segment in data["segments"]:
         content = json.dumps(
@@ -261,38 +281,54 @@ def save_analysis_cache(path, clips, candidates=None):
                 print(f"No se pudo limpiar el archivo temporal de caché: {cleanup_error}")
 
 
-def select(data, top_n=TOP_N, use_gpu=False, performance_prior=None):
+CANDIDATE_POOL_SIZE = 8
+
+
+def select(data, top_n=TOP_N, use_gpu=False, performance_prior=None, diagnostics=False, goal="balanced"):
     segs = data["segments"]
     if not segs:
         raise RuntimeError("No se encontro voz transcribible. Comprueba que el video tenga una pista de audio con dialogo.")
-    cache_path = analysis_cache_path(data, top_n, use_gpu)
+    pool_size = CANDIDATE_POOL_SIZE if diagnostics else top_n
+    cache_path = analysis_cache_path(data, pool_size, use_gpu, editorial=diagnostics, goal=goal)
     cached = load_analysis_cache(cache_path)
     if cached is not None:
         print(f"Análisis reutilizado desde caché: {cache_path.name}")
-        return choose_candidates(cached, top_n, performance_prior)
+        chosen = choose_candidates(cached, top_n, performance_prior)
+        return (chosen, 0) if diagnostics else chosen
 
     gpu_state = {"enabled": use_gpu, "failed": False}
     full_transcript = fmt_segs(segs)
-    if len(full_transcript) <= MAX_SINGLE_SUMMARY_CHARS:
-        summary = summarize_once(segs, gpu_state)
-        candidate_windows = list(windows(segs))
-        print(f"Resumen global en una pasada ({len(full_transcript)} caracteres).")
+    if diagnostics and segs[-1]["end"] <= 480 and len(full_transcript) <= MAX_SINGLE_SUMMARY_CHARS:
+        summary = "La ventana contiene toda la transcripción."
+        candidate_windows = [segs]
     else:
-        summary = summarize(segs, gpu_state)
-        print("RESUMEN:", summary[:400].replace("\n", " "))
         candidate_windows = list(windows(segs))
+        if len(full_transcript) <= MAX_SINGLE_SUMMARY_CHARS:
+            summary = summarize_once(segs, gpu_state)
+        else:
+            summary = summarize(segs, gpu_state)
     found = []
-    cacheable = True
+    skipped = 0
+    processed = 0
     for win in candidate_windows:
         if not win: continue
-        try: cands = json.loads(chat(PROMPT.format(summary=summary, count=top_n,
+        direction = summary if goal == "balanced" else f"{summary}\nDirección editorial: {GOALS[goal]}"
+        try: cands = json.loads(chat(PROMPT.format(summary=direction, count=pool_size,
                                                    mn=MIN_SEC, mx=MAX_SEC, text=fmt_segs(win)),
                                      fmt=SCHEMA, temp=0.3, gpu_state=gpu_state))["clips"]
         except Exception as ex:
-            cacheable = False
-            print("ventana omitida:", ex)
+            skipped += 1
+            logger.warning("Ventana omitida: %s", type(ex).__name__)
             continue
+        if not isinstance(cands, list):
+            skipped += 1
+            continue
+        processed += 1
         for c in cands:
+            if (not isinstance(c, dict) or not isinstance(c.get("title"), str)
+                    or not all(finite_number(c.get(key)) for key in ("start", "end", "self_contained", *W))
+                    or c["start"] >= c["end"]):
+                continue
             c["start"], c["end"] = fit(c["start"], c["end"], segs)
             d = c["end"] - c["start"]; c["score"] = round(viral_score(c), 1)
             valid = MIN_SEC - 5 <= d <= MAX_SEC + 10 and c.get("self_contained", 0) >= MIN_SELF
@@ -301,8 +337,10 @@ def select(data, top_n=TOP_N, use_gpu=False, performance_prior=None):
                 label = "OK " if c["score"] >= MIN_SCORE else "reserva"
             else:
                 label = "no "
-            print(f"  {label} {c['start']:.0f}-{c['end']:.0f}s ({d:.0f}s) auto={c.get('self_contained',0):.1f} score={c['score']} {c['title'][:45]}")
+            logger.info("Candidato %s: %.1f–%.1f s, score %.1f", label, c["start"], c["end"], c["score"])
     chosen = choose_candidates(found, top_n, performance_prior)
-    if cacheable and not gpu_state["failed"]:
+    if diagnostics and not processed:
+        raise RuntimeError("No se pudo analizar ninguna ventana. Revisa Ollama y vuelve a intentar.")
+    if not skipped and not gpu_state["failed"]:
         save_analysis_cache(cache_path, chosen, found)
-    return chosen
+    return (chosen, skipped) if diagnostics else chosen

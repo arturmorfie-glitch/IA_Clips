@@ -6,7 +6,7 @@
   <meta name="theme-color" content="#080a10">
   <meta name="description" content="ViralClip Studio convierte tus vídeos en clips verticales listos para publicar.">
   <title>ViralClip Studio</title>
-  <link rel="stylesheet" href="/static/styles.css?v=publishing-center-3">
+  <link rel="stylesheet" href="/static/styles.css?v=cut-room-1">
 </head>
 <body>
   <aside class="sidebar" aria-label="Navegación principal">
@@ -38,6 +38,33 @@
       <div class="sidebar-foot"><span aria-hidden="true">◈</span> PROCESAMIENTO LOCAL</div>
     </div>
   </aside>
+
+  <dialog id="reviewDialog" aria-labelledby="reviewTitle">
+    <div class="review-heading">
+      <h2 id="reviewTitle">Sala de corte</h2>
+      <button id="closeReview" class="icon-button" type="button" aria-label="Cerrar revisión">×</button>
+    </div>
+    <div class="review-grid">
+      <div class="review-preview">
+        <div class="review-player">
+          <video id="reviewVideo" controls playsinline preload="metadata"></video>
+          <div id="reviewGuide" aria-hidden="true" hidden></div>
+        </div>
+        <label class="review-guide-toggle">
+          <input id="showReviewGuide" type="checkbox"> Guía de recorte vertical centrado
+        </label>
+        <button id="reviewProxy" class="retry-button" type="button">Usar vista previa compatible</button>
+      </div>
+      <form id="reviewForm">
+        <p id="reviewNote" role="status"></p>
+        <div id="reviewCandidates"></div>
+        <div class="review-buttons">
+          <button type="button" class="retry-button" id="saveReviewDraft">Guardar borrador</button>
+          <button type="submit" class="primary-button" id="approveReview">Exportar seleccionados</button>
+        </div>
+      </form>
+    </div>
+  </dialog>
 
   <main>
     <header>
@@ -105,18 +132,29 @@
             </div>
             <span class="ai-badge"><span aria-hidden="true">✦</span> IA LOCAL</span>
           </div>
+          <label>Dirección editorial
+            <select id="editorialGoal">
+              <option value="balanced">Equilibrada</option>
+              <option value="teach">Enseñar algo práctico</option>
+              <option value="story">Contar una historia</option>
+              <option value="discussion">Abrir conversación</option>
+              <option value="portfolio">Combinar ideas, historias y opiniones</option>
+            </select>
+          </label>
           <label>Objetivo de clips
             <select id="clipCount"><option value="3">3 clips</option><option value="5" selected>5 clips</option><option value="8">8 clips</option></select>
             <small class="field-hint">Se intentará generar esta cantidad; puede ser menor si el vídeo no ofrece suficientes fragmentos con voz clara y contexto completo.</small>
           </label>
-          <label>Formato de salida
-            <select id="format"><option>1080 × 1920 · Máx. 30 FPS</option></select>
-          </label>
-          <label>Estilo de subtítulos
-            <select id="subtitles"><option>Hormozi · palabras resaltadas</option></select>
+          <label>Calidad de exportación
+            <select id="quality">
+              <option value="fast">Rápida</option>
+              <option value="balanced" selected>Equilibrada</option>
+              <option value="ultra">Máxima</option>
+            </select>
+            <small class="field-hint">Elige vertical u horizontal al revisar el clip.</small>
           </label>
           <button class="generate-button" id="generateButton" type="button" disabled>
-            <span>Generar clips</span><span class="arrow" aria-hidden="true">↗</span>
+            <span>Buscar candidatos</span><span class="arrow" aria-hidden="true">↗</span>
           </button>
           <p class="settings-footnote"><span aria-hidden="true">◈</span> Tu vídeo se procesa localmente en este equipo.</p>
         </div>
@@ -159,6 +197,9 @@
         </div>
         <span class="privacy-badge"><span aria-hidden="true">◈</span> MÉTRICAS LOCALES</span>
       </div>
+
+      <p class="section-description" id="editorialSummary" aria-live="polite"></p>
+      <ul id="editorialPreferences" class="editorial-preferences"></ul>
 
       <div class="performance-stats" aria-label="Resumen de rendimiento">
         <article class="performance-stat">
@@ -335,6 +376,6 @@
   </main>
 
   <div class="toast" id="toast" role="status" aria-live="polite"></div>
-  <script src="/static/app.js?v=publishing-center-2"></script>
+  <script src="/static/app.js?v=export-formats-1"></script>
 </body>
 </html>

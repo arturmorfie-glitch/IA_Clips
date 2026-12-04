@@ -4,6 +4,13 @@ const state = {
   publishingClips: [],
   publishingProviders: [],
   publishingSelectedKey: "",
+  jobsSignature: "",
+  reviewJob: null,
+  reviewVersion: 0,
+  reviewBusy: false,
+  reviewEnd: null,
+  reviewWords: [],
+  reviewActive: null,
 };
 
 function toast(message) {
@@ -25,7 +32,7 @@ function formatDuration(seconds) {
 }
 
 function selectFile(file) {
-  if (!file || !file.type.startsWith("video/")) {
+  if (!file || !/\.(mp4|mov|mkv|avi|webm|m4v)$/i.test(file.name)) {
     toast("Selecciona un archivo de vídeo válido");
     return;
   }
@@ -80,7 +87,11 @@ async function loadStatus() {
 
 async function loadJobs() {
   const response = await fetch("/api/jobs");
+  if (!response.ok) return;
   const jobs = await response.json();
+  const signature = JSON.stringify(jobs);
+  if (signature === state.jobsSignature) return;
+  state.jobsSignature = signature;
   const recent = document.getElementById("recentJobs");
   const list = document.getElementById("jobsList");
   if (!jobs.length) {
@@ -99,18 +110,22 @@ async function loadJobs() {
       </div>
       <div class="job-action">
         ${job.status === "done" ? `<small>${job.result?.clips ?? "—"}${(job.result?.requested_clips ?? job.clip_count) ? ` de ${job.result?.requested_clips ?? job.clip_count}` : ""} clips</small>` : ""}
+        ${job.status === "review" ? `<button class="retry-button" data-review="${job.id}">Revisar candidatos</button>` : ""}
         ${job.status === "error" ? `<button class="retry-button" data-retry="${job.id}">Reintentar</button>` : ""}
-        ${job.status === "done" && job.result?.clips < (job.result?.requested_clips ?? job.clip_count) ? `<button class="retry-button" data-retry="${job.id}">Regenerar</button>` : ""}
+        ${job.status === "done" ? `<button class="retry-button" data-regenerate="true" data-retry="${job.id}">Regenerar</button>` : ""}
       </div>
     </div>`).join("");
   recent.innerHTML = rows;
   list.innerHTML = rows;
+  document.querySelectorAll("[data-review]").forEach(button => {
+    button.addEventListener("click", () => openReview(button.dataset.review));
+  });
   document.querySelectorAll("[data-retry]").forEach(button => button.addEventListener("click", async () => {
     const idleText = button.textContent;
     button.disabled = true;
     button.textContent = "Procesando...";
     try {
-      const response = await fetch(`/api/jobs/${button.dataset.retry}/retry`, { method: "POST" });
+      const response = await fetch(`/api/jobs/${button.dataset.retry}/retry${button.dataset.regenerate ? "?review=true" : ""}`, { method: "POST" });
       const data = await response.json();
       if (!response.ok) throw new Error(data.detail || "No fue posible reintentar");
       toast(`Nuevo trabajo iniciado · ${data.job}`);
@@ -147,9 +162,10 @@ async function loadLibrary() {
         ${project.selection_note ? `<p class="selection-note">${escapeHtml(project.selection_note)}</p>` : ""}
         <div class="project-clips">${project.clips.map(clip => `
           <article class="clip-card">
-            ${clip.thumbnail_url ? `<img src="${clip.thumbnail_url}" alt="">` : ""}
+            ${clip.thumbnail_url ? `<img src="${clip.thumbnail_url}" alt="" loading="lazy" decoding="async">` : ""}
             <div class="clip-info">
               <strong>${escapeHtml(clip.title || clip.file)}</strong>
+              ${clip.orientation === "horizontal" ? "<small>Horizontal · 16:9</small>" : clip.orientation === "vertical" ? "<small>Vertical · 9:16</small>" : ""}
               ${clip.context ? `<p class="clip-context"><span>Contexto</span>${escapeHtml(clip.context)}</p>` : ""}
               ${clip.description ? `<p>${escapeHtml(clip.description)}</p>` : ""}
               <div class="clip-actions">
@@ -296,6 +312,16 @@ async function loadPerformance() {
     renderPerformanceInsights(summary.insights);
     renderPerformanceRecords(data.records);
     state.performanceRecords = data.records;
+    const editorial = data.editorial;
+    document.getElementById("editorialSummary").textContent = editorial?.candidates
+      ? editorial.accepted + " de " + editorial.candidates + " candidatos aceptados · " + editorial.sources + " vídeos revisados" +
+        (editorial.median_seconds_to_approval == null ? "" : " · " +
+          formatDuration(editorial.median_seconds_to_approval) + " hasta la primera aprobación (mediana)")
+      : "Las decisiones de revisión aparecerán aquí.";
+    document.getElementById("editorialPreferences").replaceChildren(
+      ...(editorial?.preferences || []).map(item => publishingElement("li", "",
+        item.label + " · " + item.sources + " de " + item.reviewed + " vídeos revisados"))
+    );
 
     const select = document.getElementById("performanceClip");
     const selected = select.selectedOptions[0];
@@ -336,6 +362,7 @@ const publishingStatusLabels = {
   published: "Publicado",
   failed: "Revisar",
   interrupted: "Interrumpido",
+  uncertain: "Sin confirmar",
 };
 
 const providerCredentialFields = {
@@ -540,6 +567,30 @@ function renderPublishingDestinations(providers) {
   updatePublishButton();
 }
 
+function publicationAction(id, label, action, confirmation, body) {
+  const button = publishingElement("button", "retry-button", label);
+  button.type = "button";
+  button.addEventListener("click", async () => {
+    if (confirmation && !window.confirm(confirmation)) return;
+    button.disabled = true;
+    try {
+      const response = await fetch("/api/publishing/jobs/" + encodeURIComponent(id) + "/" + action, {
+        method: "POST", headers: { "Content-Type": "application/json" },
+        body: body ? JSON.stringify(body) : undefined,
+      });
+      const data = await response.json();
+      if (!response.ok) throw new Error(responseError(data, "No se pudo verificar la entrega"));
+      toast(publishingStatusLabels[data.status] || data.status);
+      await loadPublishingJobs();
+    } catch (error) {
+      toast(error.message);
+    } finally {
+      button.disabled = false;
+    }
+  });
+  return button;
+}
+
 function renderPublishingJobs(jobs) {
   const container = document.getElementById("publishingJobs");
   container.replaceChildren();
@@ -567,8 +618,24 @@ function renderPublishingJobs(jobs) {
       publishingElement("small", "", `${job.project} / ${job.clip_file} · ${formatDate(job.created_at.slice(0, 10))}`)
     );
     if (job.error) main.append(publishingElement("small", "publishing-job-error", job.error));
-    if (job.remote_id) main.append(publishingElement("small", "", `ID de publicación: ${job.remote_id}`));
+    if (job.remote_id) main.append(publishingElement("small", "", `Referencia remota: ${job.remote_id}`));
     row.append(status, main);
+    if (job.can_reconcile || job.can_close_unconfirmed) {
+      const actions = publishingElement("div", "publishing-job-actions");
+      if (job.can_reconcile) {
+        actions.append(publicationAction(job.id, "Verificar estado", "reconcile"));
+        if (job.platform === "youtube") {
+          actions.append(publicationAction(job.id, "Reanudar YouTube", "reconcile?resume_youtube=true",
+            "¿Reanudar la misma sesión de YouTube si aún admite datos?"));
+        }
+      }
+      if (job.can_close_unconfirmed) {
+        actions.append(publicationAction(job.id, "Marcar como no publicado", "close-unconfirmed",
+          "Solo confirma si revisaste la cuenta original y el clip no aparece ni está procesándose.",
+          { verified_absent: true }));
+      }
+      row.append(actions);
+    }
     container.append(row);
   });
 }
@@ -790,9 +857,13 @@ async function submitApprovedPublication(event) {
   );
   const platforms = [...document.querySelectorAll("[data-publish-platform]:checked")].map(input => input.value);
   if (!selected || !platforms.length || !document.getElementById("publishingConsent").checked) return;
-  const names = platforms.map(platform =>
-    state.publishingProviders.find(provider => provider.platform === platform)?.label || platform
+  const destinations = platforms.map(platform =>
+    state.publishingProviders.find(provider => provider.platform === platform)
   );
+  const names = destinations.map(provider => provider.label + " · " + (provider.account?.username || ""));
+  const connections = Object.fromEntries(destinations.map(provider =>
+    [provider.platform, provider.account?.connection_id]
+  ));
   const privacy = Object.fromEntries(platforms.map(platform => [
     platform,
     document.querySelector(`[data-publish-privacy="${platform}"]`).value,
@@ -806,11 +877,7 @@ async function submitApprovedPublication(event) {
   button.disabled = true;
   button.querySelector("span").textContent = "Enviando a la cola…";
   try {
-    const response = await fetch("/api/publishing/publish", {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({
-        request_id: crypto.randomUUID(),
+    const payload = {
         project: selected.project,
         clip_file: selected.clip_file,
         clip_id: selected.clip_id,
@@ -818,15 +885,25 @@ async function submitApprovedPublication(event) {
         title: document.getElementById("publishingTitle").value.trim(),
         caption: document.getElementById("publishingCaption").value.trim(),
         privacy,
+        connections,
         brand_content_toggle: platforms.includes("tiktok")
           && document.getElementById("publishingThirdPartyBrand").checked,
         brand_organic_toggle: platforms.includes("tiktok")
           && document.getElementById("publishingOwnBrand").checked,
         confirmed: true,
-      }),
+    };
+    const key = JSON.stringify(payload);
+    const pending = JSON.parse(sessionStorage.getItem("viralclip.pendingPublication") || "null");
+    const requestId = pending?.key === key ? pending.id : crypto.randomUUID();
+    sessionStorage.setItem("viralclip.pendingPublication", JSON.stringify({ key, id: requestId }));
+    const response = await fetch("/api/publishing/publish", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ ...payload, request_id: requestId }),
     });
     const data = await response.json();
     if (!response.ok) throw new Error(responseError(data, "No se pudo iniciar la publicación"));
+    sessionStorage.removeItem("viralclip.pendingPublication");
     toast(`Publicación confirmada · ${data.jobs.length} destino${data.jobs.length === 1 ? "" : "s"}`);
     document.getElementById("publishingConsent").checked = false;
     await loadPublishing();
@@ -887,6 +964,9 @@ document.getElementById("generateButton").addEventListener("click", async () => 
   const form = new FormData();
   form.append("file", state.file);
   form.append("clip_count", document.getElementById("clipCount").value);
+  form.append("quality", document.getElementById("quality").value);
+  form.append("goal", document.getElementById("editorialGoal").value);
+  form.append("review", "true");
   try {
     const response = await fetch("/api/upload", { method: "POST", body: form });
     const data = await response.json();
@@ -897,7 +977,7 @@ document.getElementById("generateButton").addEventListener("click", async () => 
   } catch (error) {
     toast(error.message);
   } finally {
-    button.querySelector("span").textContent = "Generar clips";
+    button.querySelector("span").textContent = "Buscar candidatos";
   }
 });
 
@@ -1014,10 +1094,21 @@ document.getElementById("refreshButton").addEventListener("click", () => {
 loadStatus();
 loadJobs();
 loadLibrary();
-setInterval(loadStatus, 10000);
-setInterval(loadJobs, 3000);
-setInterval(() => {
-  if (document.getElementById("performanceView").classList.contains("active")) loadPublishingJobs();
+function poll(callback, delay) {
+  setTimeout(async () => {
+    try {
+      if (!document.hidden) await callback();
+    } catch (error) {
+      console.warn("No se pudo actualizar el estado.", error);
+    } finally {
+      poll(callback, delay);
+    }
+  }, delay);
+}
+poll(loadStatus, 10000);
+poll(loadJobs, 3000);
+poll(async () => {
+  if (document.getElementById("performanceView").classList.contains("active")) await loadPublishingJobs();
 }, 5000);
 
 const publishingQuery = new URLSearchParams(window.location.search);
@@ -1030,3 +1121,329 @@ if (publishingQuery.has("publishing_connected")) {
   window.history.replaceState({}, "", window.location.pathname);
   loadPublishing();
 }
+
+const reviewDialog = document.getElementById("reviewDialog");
+const reviewVideo = document.getElementById("reviewVideo");
+
+function reviewCard(candidate, index, draft, preferences) {
+  const card = publishingElement("fieldset", "review-card");
+  card.dataset.candidate = candidate.candidate_id;
+  const variants = candidate.variants || [{
+    ...candidate, id: "original", label: "A · Corte propuesto",
+  }];
+  const recommended = variants.find(option => preferences.some(item => item.id === option.id)) || variants[0];
+  let selected = variants.find(option => option.id === draft?.variant_id) || variants[0];
+
+  const control = (tag, key) => {
+    const element = document.createElement(tag);
+    element.dataset.field = key;
+    return element;
+  };
+  const field = (name, element) => {
+    const label = publishingElement("label", "", name);
+    label.append(element);
+    return label;
+  };
+  const button = (label, action) => {
+    const element = publishingElement("button", "retry-button", label);
+    element.type = "button";
+    element.addEventListener("click", action);
+    return element;
+  };
+
+  const accepted = control("input", "approved");
+  accepted.type = "checkbox";
+  accepted.checked = draft?.approved ?? true;
+  const title = control("input", "title");
+  title.value = draft?.title ?? candidate.title.slice(0, 120);
+  title.maxLength = 120;
+  title.required = true;
+  const caption = control("textarea", "captions");
+  caption.rows = 3;
+  caption.maxLength = 5000;
+  const framing = control("select", "framing");
+  framing.add(new Option("Automático", "auto"));
+  framing.add(new Option("Conservar todo el plano", "fit"));
+  framing.add(new Option("Llenar pantalla (recorte centrado)", "fill"));
+  framing.add(new Option("Seguir al hablante (experimental)", "speaker"));
+  framing.value = draft?.framing ?? "auto";
+  const orientation = control("select", "orientation");
+  orientation.add(new Option("Vertical · 1080 × 1920", "vertical"));
+  orientation.add(new Option("Horizontal · 1920 × 1080", "horizontal"));
+  orientation.add(new Option("Ambos · dos MP4", "both"));
+  orientation.value = draft?.orientation ?? "vertical";
+  const reason = control("input", "reason");
+  reason.maxLength = 250;
+  reason.placeholder = "Ej. el gancho llega tarde";
+  reason.value = draft?.reason ?? "";
+
+  function timeInput(key) {
+    const input = control("input", key);
+    input.type = "number";
+    input.min = "0";
+    input.step = "0.01";
+    input.required = true;
+    input.addEventListener("input", refreshCaptions);
+    return input;
+  }
+  const start = timeInput("start");
+  const end = timeInput("end");
+  function refreshCaptions() {
+    caption.disabled = start.value !== start.defaultValue || end.value !== end.defaultValue;
+  }
+  const range = publishingElement("div", "review-range");
+  range.append(field("Inicio (s)", start), field("Fin (s)", end));
+  const transcript = publishingElement("div", "review-transcript");
+  transcript.setAttribute("aria-label", "Transcripción sincronizada");
+
+  function wordControls(option) {
+    return (option.words || []).map(word => {
+      const node = button(word.w, () => {
+        selectReviewWords(timedWords);
+        state.reviewEnd = Number(end.value);
+        reviewVideo.currentTime = word.s;
+      });
+      node.className = "review-word";
+      return { ...word, token: node };
+    });
+  }
+
+  let timedWords = [];
+  const choices = publishingElement("div", "review-variants");
+  function useVariant(option, saved) {
+    selected = option;
+    card.dataset.variant = option.id;
+    for (const input of [start, end]) {
+      const key = input.dataset.field;
+      input.defaultValue = option[key].toFixed(2);
+      input.value = saved?.[key] ?? input.defaultValue;
+    }
+    caption.dataset.original = (option.transcript || "").slice(0, 5000);
+    caption.value = saved?.captions ?? caption.dataset.original;
+    refreshCaptions();
+    if (state.reviewWords === timedWords && timedWords.length) selectReviewWords([]);
+    timedWords = wordControls(option);
+    transcript.replaceChildren(...timedWords.map(item => item.token));
+    choices.querySelectorAll("[data-use-variant]").forEach(element => {
+      const active = element.dataset.useVariant === option.id;
+      element.setAttribute("aria-pressed", String(active));
+      element.textContent = active ? "En tu edición" : "Usar este corte";
+    });
+  }
+
+  for (const option of variants) {
+    const tile = publishingElement("section", "review-variant");
+    const length = (option.end - option.start).toFixed(1);
+    tile.append(publishingElement("strong", "", option.label + " · " + length + " s"));
+    if (option.id === recommended.id && variants.length > 1) {
+      const preference = preferences.find(item => item.id === option.id);
+      tile.append(publishingElement("small", "", preference
+        ? "Sugerido por tus ajustes en " + preference.sources + " vídeos"
+        : "Recomendado: conserva el corte evaluado por el analizador"));
+    }
+    if (option.explanation) {
+      const tradeoff = option.id === "extend_end" ? "Añade: " : "Deja fuera: ";
+      tile.append(publishingElement("p", "", option.explanation + " " + tradeoff + "«" + option.evidence + "»"));
+    }
+    const use = button("", () => {
+      if (selected.id === option.id) return;
+      const edited = caption.value !== caption.dataset.original || caption.disabled;
+      if (!edited || window.confirm("Al cambiar de corte se restablecen los tiempos y los subtítulos editados. ¿Cambiar?")) {
+        useVariant(option);
+      }
+    });
+    use.dataset.useVariant = option.id;
+    tile.append(button("Escuchar y ver", () => playCut(option.start, option.end,
+      selected.id === option.id ? timedWords : [])), use);
+    choices.append(tile);
+  }
+  useVariant(selected, draft);
+
+  const previewActions = publishingElement("div", "review-buttons");
+  previewActions.append(button("Reproducir mi edición", () => playCut(start.valueAsNumber, end.valueAsNumber, timedWords)));
+  for (const [label, fraction] of [["Inicio", 0], ["Mitad", 0.5], ["Cierre", 0.9]]) {
+    previewActions.append(button(label, () => {
+      if (!validCut(start.valueAsNumber, end.valueAsNumber)) return;
+      selectReviewWords(timedWords);
+      reviewVideo.pause();
+      state.reviewEnd = null;
+      reviewVideo.currentTime = start.valueAsNumber + fraction * (end.valueAsNumber - start.valueAsNumber);
+    }));
+  }
+  const framingCheck = publishingElement("p", "field-hint");
+  framingCheck.setAttribute("role", "status");
+  const inspect = button("Comprobar rostros en 9:16", async () => {
+    if (!validCut(start.valueAsNumber, end.valueAsNumber)) return;
+    const query = new URLSearchParams({ start: start.value, end: end.value });
+    inspect.disabled = true;
+    framingCheck.textContent = "Comprobando tres instantes…";
+    try {
+      const response = await fetch("/api/jobs/" + state.reviewJob + "/review/framing?" + query);
+      const data = await response.json();
+      if (!response.ok) throw new Error(responseError(data, "No se pudo comprobar el encuadre"));
+      if (query.get("start") !== start.value || query.get("end") !== end.value) {
+        framingCheck.textContent = "";
+        return;
+      }
+      const readings = data.samples.map(sample => sample.phase + ": " +
+        (sample.faces == null ? "sin muestra" : sample.faces === 0 ? "sin rostro detectado"
+          : sample.outside ? sample.outside + " fuera del recorte" : "rostros dentro"));
+      framingCheck.textContent = readings.join(" · ") +
+        (data.suggest_fit ? ". Considera conservar todo el plano." : ". Es una comprobación indicativa.");
+    } catch (error) {
+      framingCheck.textContent = error.message;
+    } finally {
+      inspect.disabled = false;
+    }
+  });
+  for (const input of [start, end]) input.addEventListener("input", () => framingCheck.replaceChildren());
+  card.append(publishingElement("legend", "", "Candidato " + (index + 1)), choices,
+    field("Exportar este clip", accepted), field("Título", title), range, previewActions,
+    field("Formato de exportación", orientation), field("Encuadre", framing),
+    publishingElement("small", "field-hint",
+      "En horizontal se conserva el plano. Llenar pantalla recorta los bordes; no estira el vídeo."),
+    inspect, framingCheck, transcript, field("Subtítulos", caption),
+    publishingElement("small", "field-hint",
+      "Al corregir subtítulos, conserva el número de palabras. Otros límites usan la transcripción automática."),
+    field("Motivo de la decisión (opcional)", reason));
+  return card;
+}
+
+function validCut(start, end) {
+  if (Number.isFinite(start) && Number.isFinite(end) && end > start && start >= 0) return true;
+  toast("Selecciona un inicio y un fin válidos.");
+  return false;
+}
+
+async function playCut(start, end, words) {
+  if (!validCut(start, end)) return;
+  try {
+    selectReviewWords(words);
+    state.reviewEnd = end;
+    reviewVideo.currentTime = start;
+    await reviewVideo.play();
+  } catch {
+    toast("Prueba la vista previa compatible.");
+  }
+}
+
+function updateReviewGuide() {
+  const guide = document.getElementById("reviewGuide");
+  guide.hidden = !document.getElementById("showReviewGuide").checked || !reviewVideo.videoWidth;
+  if (guide.hidden) return;
+  const scale = Math.min(reviewVideo.clientWidth / reviewVideo.videoWidth,
+    reviewVideo.clientHeight / reviewVideo.videoHeight);
+  const height = reviewVideo.videoHeight * scale;
+  guide.style.height = height + "px";
+  guide.style.width = Math.min(height * 9 / 16, reviewVideo.videoWidth * scale) + "px";
+}
+
+reviewVideo.addEventListener("loadedmetadata", updateReviewGuide);
+document.getElementById("showReviewGuide").addEventListener("change", updateReviewGuide);
+new ResizeObserver(updateReviewGuide).observe(reviewVideo);
+
+function selectReviewWords(words) {
+  state.reviewActive?.classList.remove("active");
+  state.reviewActive = null;
+  state.reviewWords = words;
+}
+
+async function openReview(jid) {
+  try {
+    const base = "/api/jobs/" + jid;
+    const response = await fetch(base + "/review");
+    const data = await response.json();
+    if (!response.ok) throw new Error(responseError(data, "No se pudo abrir la revisión"));
+    state.reviewJob = jid;
+    state.reviewVersion = data.version;
+    document.getElementById("reviewNote").textContent = data.selection_note || "";
+    const drafts = new Map(data.draft.map(item => [item.candidate_id, item]));
+    document.getElementById("reviewCandidates").replaceChildren(...data.candidates.map(
+      (candidate, index) => reviewCard(candidate, index, drafts.get(candidate.candidate_id), data.preferences)
+    ));
+    reviewVideo.src = base + "/preview";
+    document.getElementById("reviewProxy").disabled = false;
+    if (!reviewDialog.open) reviewDialog.showModal();
+  } catch (error) {
+    toast(error.message);
+  }
+}
+
+document.getElementById("closeReview").addEventListener("click", () => reviewDialog.close());
+document.getElementById("reviewProxy").addEventListener("click", event => {
+  event.currentTarget.disabled = true;
+  reviewVideo.src = "/api/jobs/" + state.reviewJob + "/preview?proxy=true";
+});
+reviewDialog.addEventListener("close", () => {
+  selectReviewWords([]);
+  state.reviewEnd = null;
+  reviewVideo.pause();
+  reviewVideo.removeAttribute("src");
+  reviewVideo.load();
+});
+reviewVideo.addEventListener("timeupdate", () => {
+  const time = reviewVideo.currentTime;
+  const active = state.reviewWords.find(word => word.s <= time && time < word.e)?.token;
+  if (active !== state.reviewActive) {
+    state.reviewActive?.classList.remove("active");
+    active?.classList.add("active");
+    state.reviewActive = active;
+  }
+  if (state.reviewEnd !== null && reviewVideo.currentTime >= state.reviewEnd) {
+    reviewVideo.pause();
+    state.reviewEnd = null;
+  }
+});
+
+const reviewForm = document.getElementById("reviewForm");
+const draftButton = document.getElementById("saveReviewDraft");
+const exportButton = document.getElementById("approveReview");
+
+async function saveReview(draft) {
+  if (state.reviewBusy || !reviewForm.reportValidity()) return;
+  const decisions = [...reviewForm.querySelectorAll("[data-candidate]")].map(card => {
+    const get = key => card.querySelector('[data-field="' + key + '"]');
+    const captions = get("captions");
+    const time = key => get(key).value === get(key).defaultValue ? null : get(key).valueAsNumber;
+    return {
+      candidate_id: card.dataset.candidate,
+      variant_id: card.dataset.variant,
+      approved: get("approved").checked,
+      start: time("start"),
+      end: time("end"),
+      title: get("title").value.trim(),
+      framing: get("framing").value,
+      orientation: get("orientation").value,
+      reason: get("reason").value,
+      captions: !captions.disabled && captions.value !== captions.dataset.original ? captions.value : null,
+    };
+  });
+  const jid = state.reviewJob;
+  state.reviewBusy = draftButton.disabled = exportButton.disabled = true;
+  try {
+    const response = await fetch("/api/jobs/" + jid + "/review" + (draft ? "/draft" : ""), {
+      method: draft ? "PUT" : "POST", headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ decisions, version: state.reviewVersion }),
+    });
+    const data = await response.json();
+    if (!response.ok) throw new Error(responseError(data, "No se pudo guardar la revisión"));
+    if (draft) {
+      if (state.reviewJob === jid) state.reviewVersion = data.version;
+      toast("Borrador guardado. No se inició ningún render.");
+    } else {
+      if (state.reviewJob === jid) reviewDialog.close();
+      toast(data.approved ? data.approved + " clips en la cola de exportación" : "Revisión guardada, sin exportaciones");
+      await loadJobs();
+    }
+  } catch (error) {
+    toast(error.message);
+  } finally {
+    state.reviewBusy = draftButton.disabled = exportButton.disabled = false;
+  }
+}
+
+draftButton.addEventListener("click", () => saveReview(true));
+reviewForm.addEventListener("submit", event => {
+  event.preventDefault();
+  saveReview(false);
+});
