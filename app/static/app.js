@@ -11,6 +11,10 @@ const state = {
   reviewEnd: null,
   reviewWords: [],
   reviewActive: null,
+  previewObjectUrl: null,
+  previewVideo: null,
+  previewBusy: false,
+  previewGeneration: 0,
 };
 
 function toast(message) {
@@ -292,6 +296,27 @@ function renderPerformanceRecords(records) {
   });
 }
 
+function renderEditorialQuality(quality) {
+  const container = document.getElementById("editorialQuality");
+  container.replaceChildren();
+  if (!quality?.reviewed_candidates) return;
+  const summary = publishingElement(
+    "p",
+    "section-description",
+    `${quality.accepted} de ${quality.reviewed_candidates} candidatos aceptados` +
+      (quality.acceptance_pct == null ? "" : ` · ${formatMetric(quality.acceptance_pct)}%`) +
+      ". Estas cifras describen tus decisiones, no predicen viralidad."
+  );
+  container.append(summary);
+  if (quality.reasons?.length) {
+    const list = publishingElement("ul", "editorial-quality-reasons");
+    quality.reasons.forEach(reason => list.append(
+      publishingElement("li", "", `${reason.label}: ${reason.count}`)
+    ));
+    container.append(list);
+  }
+}
+
 async function loadPerformance() {
   try {
     const response = await fetch("/api/performance");
@@ -322,6 +347,7 @@ async function loadPerformance() {
       ...(editorial?.preferences || []).map(item => publishingElement("li", "",
         item.label + " · " + item.sources + " de " + item.reviewed + " vídeos revisados"))
     );
+    renderEditorialQuality(editorial?.quality);
 
     const select = document.getElementById("performanceClip");
     const selected = select.selectedOptions[0];
@@ -1172,10 +1198,87 @@ function reviewCard(candidate, index, draft, preferences) {
   orientation.add(new Option("Horizontal · 1920 × 1080", "horizontal"));
   orientation.add(new Option("Ambos · dos MP4", "both"));
   orientation.value = draft?.orientation ?? "vertical";
+  const previewOrientation = control("select", "previewOrientation");
+  previewOrientation.add(new Option("Vertical · 9:16", "vertical"));
+  previewOrientation.add(new Option("Horizontal · 16:9", "horizontal"));
+  previewOrientation.value = orientation.value === "horizontal" ? "horizontal" : "vertical";
+  const previewOrientationField = field("Formato de la vista previa", previewOrientation);
+  previewOrientationField.hidden = orientation.value !== "both";
+  orientation.addEventListener("change", () => {
+    previewOrientationField.hidden = orientation.value !== "both";
+    if (orientation.value !== "both") previewOrientation.value = orientation.value;
+  });
+  const renderedPreview = publishingElement("video", "review-rendered-preview");
+  renderedPreview.controls = true;
+  renderedPreview.playsInline = true;
+  renderedPreview.hidden = true;
+  const previewStatus = publishingElement("p", "field-hint");
+  previewStatus.setAttribute("role", "status");
+  const previewButton = button("Previsualizar exportación", async () => {
+    if (state.previewBusy) return;
+    const jid = state.reviewJob;
+    const version = state.reviewVersion;
+    const requestedOrientation = orientation.value === "both"
+      ? previewOrientation.value : orientation.value;
+    const captions = getCaptionReplacement();
+    const requestVersion = ++state.previewGeneration;
+    state.previewBusy = true;
+    previewButton.disabled = true;
+    previewStatus.textContent = "Preparando una muestra ligera; no se guardará en la Biblioteca.";
+    releaseRenderedPreview();
+    try {
+      const response = await fetch(`/api/jobs/${jid}/review/preview`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          version,
+          candidate_id: card.dataset.candidate,
+          start: start.valueAsNumber,
+          end: end.valueAsNumber,
+          framing: framing.value,
+          orientation: requestedOrientation,
+          captions,
+        }),
+      });
+      if (!response.ok) {
+        const data = await response.json();
+        throw new Error(responseError(data, "No se pudo crear la vista previa"));
+      }
+      const objectUrl = URL.createObjectURL(await response.blob());
+      if (state.previewGeneration !== requestVersion || state.reviewJob !== jid || !reviewDialog.open) {
+        URL.revokeObjectURL(objectUrl);
+        return;
+      }
+      state.previewObjectUrl = objectUrl;
+      state.previewVideo = renderedPreview;
+      renderedPreview.src = objectUrl;
+      renderedPreview.hidden = false;
+      renderedPreview.load();
+      previewStatus.textContent = `Vista previa ${requestedOrientation === "vertical" ? "vertical" : "horizontal"} · resolución reducida; la calidad final puede variar.`;
+    } catch (error) {
+      if (state.previewGeneration === requestVersion) previewStatus.textContent = error.message;
+    } finally {
+      if (state.previewGeneration === requestVersion) {
+        state.previewBusy = false;
+        previewButton.disabled = false;
+      }
+    }
+  });
   const reason = control("input", "reason");
   reason.maxLength = 250;
-  reason.placeholder = "Ej. el gancho llega tarde";
+  reason.placeholder = "Detalle opcional";
   reason.value = draft?.reason ?? "";
+  const reasonCode = control("select", "reason_code");
+  reasonCode.add(new Option("Sin motivo específico", ""));
+  [
+    ["context", "Faltaba contexto"],
+    ["hook", "El gancho llegaba tarde"],
+    ["framing", "El encuadre no funcionaba"],
+    ["captions", "Subtítulos o transcripción"],
+    ["interest", "El momento no interesaba"],
+    ["other", "Otro motivo"],
+  ].forEach(([value, label]) => reasonCode.add(new Option(label, value)));
+  reasonCode.value = draft?.reason_code ?? "";
 
   function timeInput(key) {
     const input = control("input", key);
@@ -1191,6 +1294,9 @@ function reviewCard(candidate, index, draft, preferences) {
   function refreshCaptions() {
     caption.disabled = start.value !== start.defaultValue || end.value !== end.defaultValue;
   }
+    function getCaptionReplacement() {
+      return !caption.disabled && caption.value !== caption.dataset.original ? caption.value : null;
+    }
   const range = publishingElement("div", "review-range");
   range.append(field("Inicio (s)", start), field("Fin (s)", end));
   const transcript = publishingElement("div", "review-transcript");
@@ -1302,10 +1408,11 @@ function reviewCard(candidate, index, draft, preferences) {
     field("Formato de exportación", orientation), field("Encuadre", framing),
     publishingElement("small", "field-hint",
       "En horizontal se conserva el plano. Llenar pantalla recorta los bordes; no estira el vídeo."),
+    previewOrientationField, previewButton, previewStatus, renderedPreview,
     inspect, framingCheck, transcript, field("Subtítulos", caption),
     publishingElement("small", "field-hint",
       "Al corregir subtítulos, conserva el número de palabras. Otros límites usan la transcripción automática."),
-    field("Motivo de la decisión (opcional)", reason));
+    field("Motivo principal (opcional)", reasonCode), field("Detalle adicional", reason));
   return card;
 }
 
@@ -1348,6 +1455,18 @@ function selectReviewWords(words) {
   state.reviewWords = words;
 }
 
+function releaseRenderedPreview() {
+  if (state.previewVideo) {
+    state.previewVideo.pause();
+    state.previewVideo.removeAttribute("src");
+    state.previewVideo.load();
+    state.previewVideo.hidden = true;
+  }
+  if (state.previewObjectUrl) URL.revokeObjectURL(state.previewObjectUrl);
+  state.previewVideo = null;
+  state.previewObjectUrl = null;
+}
+
 async function openReview(jid) {
   try {
     const base = "/api/jobs/" + jid;
@@ -1375,6 +1494,9 @@ document.getElementById("reviewProxy").addEventListener("click", event => {
   reviewVideo.src = "/api/jobs/" + state.reviewJob + "/preview?proxy=true";
 });
 reviewDialog.addEventListener("close", () => {
+  state.previewGeneration += 1;
+  state.previewBusy = false;
+  releaseRenderedPreview();
   selectReviewWords([]);
   state.reviewEnd = null;
   reviewVideo.pause();
@@ -1415,6 +1537,7 @@ async function saveReview(draft) {
       framing: get("framing").value,
       orientation: get("orientation").value,
       reason: get("reason").value,
+      reason_code: get("reason_code").value || null,
       captions: !captions.disabled && captions.value !== captions.dataset.original ? captions.value : null,
     };
   });

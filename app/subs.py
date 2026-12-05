@@ -45,4 +45,5 @@ def make_ass(words, t0, t1, path, group=3, replacement=None, orientation="vertic
             txt = " ".join((r"{\c&H00E5FF&\fscx115\fscy115}" + plain_text(x["w"]).upper() + r"{\r}") if j == i else plain_text(x["w"]).upper()
                            for j, x in enumerate(grp))
             lines.append(f"Dialogue: 0,{ts(max(st,0))},{ts(max(en,st+.05))},Main,,0,0,0,,{txt}")
-    open(path, "w", encoding="utf-8-sig").write("\n".join(lines))
+    with open(path, "w", encoding="utf-8-sig") as subtitle_file:
+        subtitle_file.write("\n".join(lines))

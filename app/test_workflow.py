@@ -8,7 +8,7 @@ from unittest.mock import patch
 from fastapi.testclient import TestClient
 
 import analyze
-from editorial import observed_preferences, review_variants
+from editorial import observed_preferences, review_quality_summary, review_variants
 from active_speaker import correlation
 import api
 import pipeline
@@ -25,9 +25,11 @@ class WorkflowTests(unittest.TestCase):
         self.source.write_bytes(b"original")
         self.exports = self.root / "Exports"
         self.exports.mkdir()
+        self.processing = self.root / "Processing"
+        self.processing.mkdir()
         for patcher in (
             patch.object(api, "DB", self.root / "test.db"),
-            patch.dict(api.DIRS, {"Exports": self.exports, "Processing": self.root / "Processing"}),
+            patch.dict(api.DIRS, {"Exports": self.exports, "Processing": self.processing}),
             patch.object(api, "start_worker"),
         ):
             patcher.start()
@@ -76,6 +78,51 @@ class WorkflowTests(unittest.TestCase):
         self.assertEqual(saved["approved"][0]["end"], 40)
         self.assertEqual(saved["approved"][0]["orientation"], "both")
         self.assertEqual(saved["feedback"][0]["edit"]["end_delta"], 5)
+
+    def test_review_preview_uses_light_render_and_reuses_cached_result(self):
+        api.enqueue("job", self.source, review=True)
+        api.save_job("job", status="review", analysis=self.analysis)
+        client = TestClient(api.app, base_url="http://127.0.0.1", client=("127.0.0.1", 51000))
+        transcript = {"segments": [{"start": 0, "end": 35, "text": "Idea completa.",
+                                    "words": []}]}
+
+        def render(_source, _start, _end, _ass, output, **kwargs):
+            output.write_bytes(b"preview-video")
+
+        payload = {"version": 0, "candidate_id": "one", "start": 0, "end": 35,
+                   "framing": "fit", "orientation": "vertical"}
+        with patch.object(api, "read_transcript", return_value=transcript), patch.object(
+            api, "render_vertical", side_effect=render
+        ) as renderer:
+            stale = client.post("/api/jobs/job/review/preview", json={**payload, "version": 1})
+            first = client.post("/api/jobs/job/review/preview", json=payload)
+            second = client.post("/api/jobs/job/review/preview", json=payload)
+            horizontal = client.post(
+                "/api/jobs/job/review/preview", json={**payload, "orientation": "horizontal"}
+            )
+
+        self.assertEqual(stale.status_code, 409)
+        self.assertEqual(first.status_code, 200)
+        self.assertEqual(first.content, b"preview-video")
+        self.assertEqual(second.content, b"preview-video")
+        self.assertEqual(horizontal.status_code, 200)
+        self.assertEqual(renderer.call_count, 2)
+        self.assertEqual(renderer.call_args.kwargs["quality"], "fast")
+        self.assertEqual(renderer.call_args_list[0].kwargs["output_dimensions"], (540, 960))
+        self.assertEqual(renderer.call_args_list[0].kwargs["orientation"], "vertical")
+        self.assertEqual(renderer.call_args_list[1].kwargs["output_dimensions"], (960, 540))
+        self.assertEqual(renderer.call_args_list[1].kwargs["orientation"], "horizontal")
+
+    def test_review_saves_structured_feedback_for_quality_reporting(self):
+        api.enqueue("job", self.source, review=True)
+        api.save_job("job", status="review", analysis=self.analysis)
+        client = TestClient(api.app, base_url="http://127.0.0.1", client=("127.0.0.1", 51000))
+        result = client.post("/api/jobs/job/review", json={"decisions": [{
+            "candidate_id": "one", "approved": False, "reason_code": "framing",
+        }]})
+        self.assertEqual(result.status_code, 200)
+        decisions = json.loads(api.job_row("job")["decisions"])
+        self.assertEqual(decisions["feedback"][0]["reason_code"], "framing")
 
     def test_recover_running_without_discarding_analysis(self):
         api.enqueue("job", self.source)
@@ -146,6 +193,22 @@ class WorkflowTests(unittest.TestCase):
 
 
 class SelectionTests(unittest.TestCase):
+    def test_review_quality_summary_counts_only_explicit_reasons(self):
+        reviews = [({}, {"feedback": [
+            {"approved": True, "reason_code": "hook"},
+            {"approved": False, "reason_code": "framing"},
+            {"approved": False, "reason_code": None},
+        ]})]
+        summary = review_quality_summary(reviews)
+        self.assertEqual(summary["reviewed_candidates"], 3)
+        self.assertEqual(summary["accepted"], 1)
+        self.assertEqual(summary["acceptance_pct"], 33.3)
+        self.assertEqual(
+            summary["reasons"],
+            [{"id": "framing", "label": "El encuadre no funcionaba", "count": 1},
+             {"id": "hook", "label": "El gancho llegaba tarde", "count": 1}],
+        )
+
     def test_alternative_quotes_only_words_added_to_the_cut(self):
         segments = [{"start": 0, "end": 30, "text": "La primera idea."},
                     {"start": 30.4, "end": 34, "text": "Ejemplo real."}]

@@ -41,6 +41,7 @@
 
       <h2>3. Cuándo se envía información a terceros</h2>
       <p>Al conectar una cuenta, el navegador se comunica con la plataforma seleccionada para completar su autorización. Al confirmar una publicación, ViralClip envía a esa plataforma el video elegido y los metadatos necesarios, como título, descripción y privacidad. La plataforma trata esos datos conforme a sus propias políticas y puede procesarlos en sus servidores.</p>
+      <p>La aplicación principal ViralClip Studio realiza la transcripción y el análisis con modelos configurados para ejecutarse localmente. Existe además un CLI antiguo separado (<code>viralclip.py</code>): solo si lo ejecutas con la opción explícita <code>--allow-anthropic</code>, envía el texto de la transcripción a Anthropic para analizarlo. No envía el archivo de video a Anthropic. Ese servicio externo aplica sus propias condiciones y políticas.</p>
       <p>ViralClip no envía videos a las plataformas para publicarlos antes de tu confirmación. La aplicación no vende tus videos, tokens ni datos personales. No se configura en ViralClip un servicio propio de analítica web para la aplicación de escritorio.</p>
 
       <h2>4. Conservación y control</h2>

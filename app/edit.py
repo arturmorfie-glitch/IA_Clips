@@ -182,8 +182,8 @@ def track_x(clip, step=2, speaker=False):
 
 
 AF = "highpass=f=80,afftdn=nr=12:nf=-35,acompressor=threshold=-20dB:ratio=3:attack=5:release=80,loudnorm=I=-14:TP=-1.5:LRA=11"
-def composition(ass_name, orientation, fill):
-    width, height = EXPORT_DIMENSIONS[orientation]
+def composition(ass_name, orientation, fill, dimensions=None):
+    width, height = dimensions or EXPORT_DIMENSIONS[orientation]
     if fill:
         return (f"[framed]scale={width}:{height}:force_original_aspect_ratio=increase:"
                 f"force_divisible_by=2,crop={width}:{height},setsar=1,subtitles={ass_name}[v]")
@@ -241,7 +241,7 @@ def run_encoder(command, cwd, use_gpu):
 
 
 def render_vertical(source, start, end, ass_name, out, cwd, quality="ultra", framing="auto",
-                    orientation="vertical"):
+                    orientation="vertical", output_dimensions=None):
     profile = QUALITY_PROFILES[quality]
     source = Path(source).resolve()
     cwd = Path(cwd).resolve()
@@ -266,7 +266,7 @@ def render_vertical(source, start, end, ass_name, out, cwd, quality="ultra", fra
         finally:
             proxy.unlink(missing_ok=True)
     graph_input += "[framed];"
-    graph = graph_input + composition(ass_name, orientation, framing == "fill")
+    graph = graph_input + composition(ass_name, orientation, framing == "fill", output_dimensions)
     encoders = []
     if nvenc_gpu_is_safe():
         encoders.append(["-c:v", "h264_nvenc", "-preset", profile["nvenc_preset"], "-rc", "vbr",

@@ -1,11 +1,13 @@
 #!/usr/bin/env python3
-"""ViralClip: vídeo largo -> clips verticales 9:16 con subtítulos, audio limpio y export por plataforma.
+"""Legacy CLI: long video -> short clips. Not used by ViralClip Studio.
+
+This tool transcribes locally but sends transcript text to Anthropic for analysis.
+Use the local Studio app unless you explicitly accept that external transfer.
 
 Uso:
-    export ANTHROPIC_API_KEY=...
-    python viralclip.py podcast.mp4 --out salida --max-clips 8 [--logo logo.png]
+    python viralclip.py podcast.mp4 --allow-anthropic --out salida --max-clips 8
 
-Requisitos: ffmpeg/ffprobe en el PATH, y `pip install -r requirements.txt`.
+Requires an Anthropic API key, FFmpeg/FFprobe on PATH, and the optional Anthropic package.
 """
 import argparse, hashlib, json, os, re, shutil, subprocess, sys
 from pathlib import Path
@@ -496,8 +498,12 @@ def process(video, args, hw, dev):
 
 
 def main():
-    ap = argparse.ArgumentParser()
+    ap = argparse.ArgumentParser(
+        description="Legacy CLI. Sends transcript text to Anthropic; the Studio app does not use this command."
+    )
     ap.add_argument("videos", nargs="+")
+    ap.add_argument("--allow-anthropic", action="store_true",
+                    help="confirm that transcript text may be sent to Anthropic for analysis")
     ap.add_argument("--out", default="salida")
     ap.add_argument("--max-clips", type=int, default=8)
     ap.add_argument("--min-score", type=int, default=75)
@@ -507,6 +513,8 @@ def main():
     ap.add_argument("--type", default="auto", choices=["auto", *PROFILES],
                     help="tipo de contenido; auto lo detecta por la transcripción")
     args = ap.parse_args()
+    if not args.allow_anthropic:
+        ap.error("Este CLI envía texto de la transcripción a Anthropic. Usa el Studio local o confirma con --allow-anthropic.")
     if not shutil.which("ffmpeg"):
         sys.exit("ffmpeg no está en el PATH")
     hw, dev = detect_hw()

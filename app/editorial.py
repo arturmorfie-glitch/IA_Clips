@@ -88,6 +88,39 @@ def observed_preferences(reviews):
     return [{"id": key, "label": labels[key], "sources": count, "reviewed": considered}
             for key, count in counts.items() if count >= 3 and count / considered >= 0.6]
 
+
+QUALITY_FEEDBACK_LABELS = {
+    "context": "Faltaba contexto",
+    "hook": "El gancho llegaba tarde",
+    "framing": "El encuadre no funcionaba",
+    "captions": "Subtítulos o transcripción",
+    "interest": "El momento no interesaba",
+    "other": "Otro motivo",
+}
+
+
+def review_quality_summary(reviews):
+    reviewed = accepted = 0
+    counts = {key: 0 for key in QUALITY_FEEDBACK_LABELS}
+    for _, decisions in reviews:
+        for item in decisions.get("feedback", []):
+            reviewed += 1
+            accepted += bool(item.get("approved"))
+            reason = item.get("reason_code")
+            if reason in counts:
+                counts[reason] += 1
+    return {
+        "reviewed_candidates": reviewed,
+        "accepted": accepted,
+        "acceptance_pct": round(accepted / reviewed * 100, 1) if reviewed else None,
+        "reasons": [
+            {"id": key, "label": QUALITY_FEEDBACK_LABELS[key], "count": count}
+            for key, count in sorted(counts.items(), key=lambda item: (-item[1], item[0]))
+            if count
+        ],
+    }
+
+
 def inspect_center_crop(source, start, end):
     """Estimate face cuts at three points in the source, not in the tracked output."""
     import cv2

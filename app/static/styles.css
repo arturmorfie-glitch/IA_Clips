@@ -630,3 +630,8 @@ h2 { font-size: 19px; font-weight: 700; letter-spacing: -.45px; }
 .review-buttons { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }
 .editorial-preferences { margin-top: 6px; }
 .editorial-preferences:empty { display: none; }
+.editorial-quality:empty { display: none; }
+.editorial-quality-reasons { display: flex; flex-wrap: wrap; gap: 8px 18px; margin: 4px 0 16px; padding-left: 18px; }
+.editorial-quality-reasons li { color: var(--muted, #a5a7b8); font-size: 12px; }
+.review-rendered-preview { display: block; width: min(100%, 460px); max-height: 55vh; margin-top: 8px; background: #090a10; border-radius: 8px; }
+.review-rendered-preview[hidden] { display: none; }

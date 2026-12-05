@@ -8,6 +8,7 @@ import os
 import re
 import secrets
 import sqlite3
+import tempfile
 import threading
 import subprocess
 import logging
@@ -39,6 +40,7 @@ from performance import (
     performance_learning_prior,
     performance_summary,
 )
+from edit import render_vertical
 from hardware import (
     GPU_CPU_ONLY,
     NVENC_GPU_ENABLED,
@@ -52,8 +54,8 @@ from hardware import (
 )
 from pipeline import analyze_source, render_revision
 from storage import exclusive_lock, file_digest
-from editorial import inspect_center_crop, observed_preferences, review_variants
-from subs import caption_words
+from editorial import inspect_center_crop, observed_preferences, review_quality_summary, review_variants
+from subs import caption_words, make_ass
 from transcribe import read_transcript
 from publishing import (
     CALLBACK_BASE_URL, GRAPH_API_VERSION,
@@ -458,11 +460,22 @@ class CandidateDecision(BaseModel):
     framing: Literal["auto", "fit", "speaker", "fill"] = "auto"
     orientation: Literal["vertical", "horizontal", "both"] = "vertical"
     reason: str = Field(default="", max_length=250)
+    reason_code: Literal["context", "hook", "framing", "captions", "interest", "other"] | None = None
 
 
 class ReviewRequest(BaseModel):
     version: int | None = Field(default=None, ge=0)
     decisions: list[CandidateDecision] = Field(min_length=1, max_length=8)
+
+
+class ReviewPreviewRequest(BaseModel):
+    version: int = Field(ge=0)
+    candidate_id: str = Field(min_length=1, max_length=128)
+    start: float = Field(ge=0, allow_inf_nan=False)
+    end: float = Field(gt=0, allow_inf_nan=False)
+    framing: Literal["auto", "fit", "speaker", "fill"] = "auto"
+    orientation: Literal["vertical", "horizontal"]
+    captions: str | None = Field(default=None, max_length=5000)
 
 
 class PerformanceRequest(BaseModel):
@@ -727,7 +740,7 @@ def get_preview(jid: str, proxy: bool = False):
         return FileResponse(source)
     source_id = json.loads(row["analysis"])["source_id"]
     cache = DIRS["Processing"] / "Previews"
-    cache.mkdir(exist_ok=True)
+    cache.mkdir(parents=True, exist_ok=True)
     preview = cache / f"{source_id}.mp4"
     with preview_lock:
         if not preview.is_file():
@@ -748,6 +761,65 @@ def get_preview(jid: str, proxy: bool = False):
     return FileResponse(preview, media_type="video/mp4")
 
 
+@app.post("/api/jobs/{jid}/review/preview")
+def render_review_preview(jid: str, body: ReviewPreviewRequest):
+    row = job_row(jid)
+    if row["status"] != "review" or body.version != row["review_version"]:
+        raise HTTPException(409, "La revisión cambió. Vuelve a abrirla antes de crear la vista previa.")
+    analysis = load_review_analysis(row)
+    if not any(candidate["candidate_id"] == body.candidate_id for candidate in analysis["candidates"]):
+        raise HTTPException(404, "Candidato no encontrado.")
+    if not 1 <= body.end - body.start <= 85 or body.end > analysis["speech_end"] + 0.5:
+        raise HTTPException(400, "Selecciona un intervalo válido para la vista previa.")
+    try:
+        source = resolve_job_source(row)
+    except FileNotFoundError as exc:
+        raise HTTPException(404, str(exc)) from exc
+    if file_digest(source) != analysis["source_id"]:
+        raise HTTPException(409, "El vídeo original cambió desde el análisis. Vuelve a analizarlo.")
+    transcript = read_transcript(analysis["source_id"], analysis.get("transcript_key"))
+    if transcript is None:
+        raise HTTPException(409, "La transcripción guardada no está disponible para crear la vista previa.")
+    words = [word for segment in transcript["segments"] for word in segment["words"]]
+    if body.captions is not None and len(body.captions.split()) != len(
+        caption_words(words, body.start, body.end)
+    ):
+        raise HTTPException(400, "Para conservar la sincronía, corrige palabras sin agregar ni quitar ninguna.")
+
+    dimensions = {
+        "vertical": (540, 960),
+        "horizontal": (960, 540),
+    }[body.orientation]
+    cache_key = hashlib.sha256(json.dumps(
+        ["review-preview-v1", analysis["source_id"], body.start, body.end,
+         body.framing, body.orientation, body.captions],
+        ensure_ascii=False, separators=(",", ":"),
+    ).encode("utf-8")).hexdigest()
+    cache = DIRS["Processing"] / "Previews"
+    cache.mkdir(parents=True, exist_ok=True)
+    preview = cache / f"{cache_key}.mp4"
+    with preview_lock:
+        if not preview.is_file():
+            with tempfile.TemporaryDirectory(prefix=f".{cache_key[:12]}-", dir=cache) as directory:
+                work = Path(directory)
+                make_ass(words, body.start, body.end, work / "captions.ass",
+                         replacement=body.captions, orientation=body.orientation)
+                temporary = work / "preview.mp4"
+                try:
+                    render_vertical(
+                        source, body.start, body.end, "captions.ass", temporary, cwd=work,
+                        quality="fast", framing=body.framing, orientation=body.orientation,
+                        output_dimensions=dimensions,
+                    )
+                except (OSError, RuntimeError, subprocess.SubprocessError) as exc:
+                    logger.warning("No se pudo crear la vista previa del trabajo %s: %s", jid, type(exc).__name__)
+                    raise HTTPException(422, "No se pudo crear la vista previa. Revisa el formato y vuelve a intentarlo.") from exc
+                if not temporary.is_file() or temporary.stat().st_size == 0:
+                    raise HTTPException(422, "FFmpeg no generó una vista previa válida.")
+                temporary.replace(preview)
+    return FileResponse(preview, media_type="video/mp4", headers={"Cache-Control": "no-store"})
+
+
 @app.post("/api/jobs/{jid}/review")
 def approve_review(jid: str, body: ReviewRequest):
     row = job_row(jid)
@@ -757,7 +829,7 @@ def approve_review(jid: str, body: ReviewRequest):
     approved, feedback = [], []
     for decision, candidate, start, end in candidate_choices(analysis, body):
         entry = {"candidate_id": decision.candidate_id, "approved": decision.approved,
-                 "reason": decision.reason.strip()}
+                 "reason": decision.reason.strip(), "reason_code": decision.reason_code}
         feedback.append(entry)
         if not decision.approved:
             continue
@@ -1091,7 +1163,8 @@ def get_performance():
     return {
         "editorial": {"sources": len(reviews), "accepted": accepted, "candidates": candidates,
                       "median_seconds_to_approval": round(median(elapsed)) if elapsed else None,
-                      "preferences": observed_preferences(reviews)},
+                      "preferences": observed_preferences(reviews),
+                      "quality": review_quality_summary(reviews)},
         "summary": performance_summary(records),
         "clips": clips,
         "records": records[:100],
