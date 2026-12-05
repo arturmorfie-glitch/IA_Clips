@@ -64,7 +64,7 @@ from publishing import (
     PublishingError,
     authorization_url,
     callback_url,
-    exchange_code,
+    exchange_accounts,
     make_oauth_state,
     protect_json,
     unprotect_json,
@@ -232,16 +232,105 @@ def init_db():
             updated_at TEXT NOT NULL
         )""")
         conn.execute("""CREATE TABLE IF NOT EXISTS publishing_accounts (
-            platform TEXT PRIMARY KEY,
+            connection_id TEXT PRIMARY KEY NOT NULL,
+            platform TEXT NOT NULL,
             account_id TEXT NOT NULL,
             username TEXT NOT NULL,
+            label TEXT NOT NULL,
             privacy_options TEXT NOT NULL,
             credentials BLOB NOT NULL,
             connected_at TEXT NOT NULL,
-            expires_at INTEGER NOT NULL DEFAULT 0, connection_id TEXT
+            expires_at INTEGER NOT NULL DEFAULT 0
         )""")
-        if "connection_id" not in {row["name"] for row in conn.execute("PRAGMA table_info(publishing_accounts)")}:
+        account_columns = {
+            row["name"] for row in conn.execute("PRAGMA table_info(publishing_accounts)")
+        }
+        if "connection_id" not in account_columns:
             conn.execute("ALTER TABLE publishing_accounts ADD COLUMN connection_id TEXT")
+            account_columns.add("connection_id")
+        if "label" not in account_columns:
+            conn.execute("ALTER TABLE publishing_accounts ADD COLUMN label TEXT")
+            account_columns.add("label")
+        conn.execute(
+            "UPDATE publishing_accounts SET connection_id=lower(hex(randomblob(16))) "
+            "WHERE connection_id IS NULL"
+        )
+        conn.execute("UPDATE publishing_accounts SET label=username WHERE label IS NULL OR label=''")
+        account_primary_key = [
+            row["name"] for row in sorted(
+                conn.execute("PRAGMA table_info(publishing_accounts)").fetchall(),
+                key=lambda column: column["pk"],
+            ) if row["pk"]
+        ]
+        if account_primary_key != ["connection_id"]:
+            legacy_account_columns = {
+                row["name"] for row in conn.execute("PRAGMA table_info(publishing_accounts)")
+            }
+            conn.execute("""CREATE TABLE publishing_accounts_multi (
+                connection_id TEXT PRIMARY KEY NOT NULL,
+                platform TEXT NOT NULL,
+                account_id TEXT NOT NULL,
+                username TEXT NOT NULL,
+                label TEXT NOT NULL,
+                privacy_options TEXT NOT NULL,
+                credentials BLOB NOT NULL,
+                connected_at TEXT NOT NULL,
+                expires_at INTEGER NOT NULL DEFAULT 0
+            )""")
+            label_column = "label" if "label" in legacy_account_columns else "username"
+            conn.execute(
+                f"""INSERT INTO publishing_accounts_multi
+                    (connection_id, platform, account_id, username, label, privacy_options,
+                     credentials, connected_at, expires_at)
+                    SELECT connection_id, platform, account_id, username, {label_column},
+                           privacy_options, credentials, connected_at, expires_at
+                    FROM publishing_accounts"""
+            )
+            conn.execute("DROP TABLE publishing_accounts")
+            conn.execute(
+                "ALTER TABLE publishing_accounts_multi RENAME TO publishing_accounts"
+            )
+
+        profiles_existed = conn.execute(
+            "SELECT 1 FROM sqlite_master WHERE type='table' AND name='publishing_profiles'"
+        ).fetchone() is not None
+        conn.execute("""CREATE TABLE IF NOT EXISTS publishing_profiles (
+            id TEXT PRIMARY KEY,
+            name TEXT NOT NULL COLLATE NOCASE UNIQUE,
+            created_at TEXT NOT NULL,
+            updated_at TEXT NOT NULL
+        )""")
+        conn.execute("""CREATE TABLE IF NOT EXISTS publishing_profile_accounts (
+            profile_id TEXT NOT NULL,
+            platform TEXT NOT NULL,
+            connection_id TEXT NOT NULL,
+            PRIMARY KEY(profile_id, platform)
+        )""")
+        conn.execute(
+            "CREATE INDEX IF NOT EXISTS idx_publishing_accounts_platform "
+            "ON publishing_accounts(platform, label)"
+        )
+        conn.execute(
+            "CREATE INDEX IF NOT EXISTS idx_publishing_profile_accounts_connection "
+            "ON publishing_profile_accounts(connection_id)"
+        )
+        if not profiles_existed:
+            legacy_accounts = conn.execute(
+                "SELECT platform, connection_id FROM publishing_accounts"
+            ).fetchall()
+            if legacy_accounts:
+                profile_id = uuid.uuid4().hex
+                timestamp = now()
+                conn.execute(
+                    "INSERT INTO publishing_profiles(id, name, created_at, updated_at) "
+                    "VALUES (?, 'General', ?, ?)",
+                    (profile_id, timestamp, timestamp),
+                )
+                conn.executemany(
+                    """INSERT INTO publishing_profile_accounts
+                       (profile_id, platform, connection_id) VALUES (?, ?, ?)""",
+                    [(profile_id, row["platform"], row["connection_id"]) for row in legacy_accounts],
+                )
         conn.execute("""CREATE TABLE IF NOT EXISTS publishing_oauth_states (
             state TEXT PRIMARY KEY,
             platform TEXT NOT NULL,
@@ -265,6 +354,9 @@ def init_db():
             updated_at TEXT NOT NULL,
             brand_content_toggle INTEGER NOT NULL DEFAULT 0,
             brand_organic_toggle INTEGER NOT NULL DEFAULT 0,
+            profile_id TEXT,
+            profile_name TEXT,
+            destination_label TEXT,
             UNIQUE(request_id, platform)
         )""")
         publishing_columns = {
@@ -277,11 +369,23 @@ def init_db():
                 conn.execute(
                     f"ALTER TABLE publishing_jobs ADD COLUMN {column} INTEGER NOT NULL DEFAULT 0"
                 )
-        for column, kind in (("connection_id", "TEXT"), ("file_digest", "TEXT"),
-                             ("remote_session", "BLOB"), ("published_at", "TEXT")):
+        for column, kind in (
+            ("connection_id", "TEXT"),
+            ("file_digest", "TEXT"),
+            ("remote_session", "BLOB"),
+            ("published_at", "TEXT"),
+            ("profile_id", "TEXT"),
+            ("profile_name", "TEXT"),
+            ("destination_label", "TEXT"),
+        ):
             if column not in publishing_columns:
                 conn.execute(f"ALTER TABLE publishing_jobs ADD COLUMN {column} {kind}")
-        conn.execute("UPDATE publishing_accounts SET connection_id=lower(hex(randomblob(16))) WHERE connection_id IS NULL")
+        conn.execute("""UPDATE publishing_jobs
+                        SET destination_label=(
+                            SELECT label FROM publishing_accounts
+                            WHERE publishing_accounts.connection_id=publishing_jobs.connection_id
+                        )
+                        WHERE destination_label IS NULL""")
         conn.execute("""UPDATE publishing_jobs SET published_at=updated_at
                         WHERE status='published' AND connection_id IS NULL AND published_at IS NULL""")
         conn.execute(
@@ -1201,7 +1305,17 @@ class PublishRequest(BaseModel):
     brand_content_toggle: bool = False
     brand_organic_toggle: bool = False
     confirmed: Literal[True]
+    profile_id: str = Field(min_length=1, max_length=64)
     connections: dict[str, str] = Field(default_factory=dict)
+
+
+class NicheProfileRequest(BaseModel):
+    name: str = Field(min_length=1, max_length=60)
+    destinations: dict[str, str] = Field(default_factory=dict)
+
+
+class PublishingAccountLabelRequest(BaseModel):
+    label: str = Field(min_length=1, max_length=100)
 
 
 def publishing_credentials(platform):
@@ -1213,12 +1327,47 @@ def publishing_credentials(platform):
     return unprotect_json(row["credentials"]) if row else None
 
 
-def publishing_account(platform):
+def publishing_account(platform, connection_id):
     with db() as conn:
         return conn.execute(
-            "SELECT * FROM publishing_accounts WHERE platform=?",
-            (platform,),
+            "SELECT * FROM publishing_accounts WHERE platform=? AND connection_id=?",
+            (platform, connection_id),
         ).fetchone()
+
+
+def publishing_profiles(conn):
+    profiles = conn.execute(
+        "SELECT id, name, created_at, updated_at FROM publishing_profiles ORDER BY name COLLATE NOCASE"
+    ).fetchall()
+    destinations = conn.execute(
+        "SELECT profile_id, platform, connection_id FROM publishing_profile_accounts"
+    ).fetchall()
+    by_profile = {}
+    for row in destinations:
+        by_profile.setdefault(row["profile_id"], {})[row["platform"]] = row["connection_id"]
+    return [
+        {
+            "id": row["id"],
+            "name": row["name"],
+            "created_at": row["created_at"],
+            "updated_at": row["updated_at"],
+            "destinations": by_profile.get(row["id"], {}),
+        }
+        for row in profiles
+    ]
+
+
+def validated_profile_destinations(conn, destinations):
+    if set(destinations) - set(PROVIDERS):
+        raise HTTPException(400, "El perfil contiene una plataforma no admitida.")
+    for platform, connection_id in destinations.items():
+        account = conn.execute(
+            "SELECT 1 FROM publishing_accounts WHERE platform=? AND connection_id=?",
+            (platform, connection_id),
+        ).fetchone()
+        if account is None:
+            raise HTTPException(400, f"La cuenta seleccionada de {PUBLISHING_LABELS[platform]} ya no está conectada.")
+    return destinations
 
 
 def publishing_job_dict(row):
@@ -1228,6 +1377,7 @@ def publishing_job_dict(row):
     item["can_close_unconfirmed"] = pending and bool(item["connection_id"])
     item.pop("file_digest", None)
     item.pop("connection_id", None)
+    item.pop("profile_id", None)
     item["platform_label"] = PUBLISHING_LABELS[item["platform"]]
     return item
 
@@ -1235,20 +1385,19 @@ def publishing_job_dict(row):
 @app.get("/api/publishing")
 def get_publishing():
     with db() as conn:
-        accounts = {
-            row["platform"]: {
+        accounts = {}
+        for row in conn.execute(
+            "SELECT platform, username, label, privacy_options, connected_at, connection_id "
+            "FROM publishing_accounts ORDER BY platform, label COLLATE NOCASE"
+        ).fetchall():
+            accounts.setdefault(row["platform"], []).append({
                 "platform": row["platform"],
                 "username": row["username"],
-                "account_id": row["account_id"],
+                "label": row["label"],
                 "privacy_options": json.loads(row["privacy_options"]),
                 "connected_at": row["connected_at"],
                 "connection_id": row["connection_id"],
-            }
-            for row in conn.execute(
-                "SELECT platform, username, account_id, privacy_options, connected_at, connection_id "
-                "FROM publishing_accounts"
-            ).fetchall()
-        }
+            })
         configured = {
             row["platform"] for row in conn.execute(
                 "SELECT platform FROM publishing_config"
@@ -1257,22 +1406,102 @@ def get_publishing():
         jobs = conn.execute(
             "SELECT * FROM publishing_jobs ORDER BY created_at DESC LIMIT 50"
         ).fetchall()
+        profiles = publishing_profiles(conn)
     providers = []
     for platform in PROVIDERS:
-        account = accounts.get(platform)
+        provider_accounts = accounts.get(platform, [])
         providers.append({
             "platform": platform,
             "label": PUBLISHING_LABELS[platform],
             "configured": platform in configured,
-            "connected": account is not None,
-            "account": account,
+            "connected": bool(provider_accounts),
+            "accounts": provider_accounts,
             "callback_url": callback_url(platform),
         })
     return {
         "providers": providers,
+        "profiles": profiles,
         "clips": available_performance_clips(),
         "jobs": [publishing_job_dict(row) for row in jobs],
     }
+
+@app.post("/api/publishing/profiles")
+def create_publishing_profile(body: NicheProfileRequest):
+    name = body.name.strip()
+    if not name:
+        raise HTTPException(400, "Escribe un nombre para el perfil.")
+    profile_id = uuid.uuid4().hex
+    timestamp = now()
+    with db() as conn:
+        conn.execute("BEGIN IMMEDIATE")
+        if conn.execute(
+            "SELECT 1 FROM publishing_profiles WHERE name=? COLLATE NOCASE",
+            (name,),
+        ).fetchone():
+            raise HTTPException(409, "Ya existe un perfil con ese nombre.")
+        destinations = validated_profile_destinations(conn, body.destinations)
+        conn.execute(
+            "INSERT INTO publishing_profiles(id, name, created_at, updated_at) VALUES (?, ?, ?, ?)",
+            (profile_id, name, timestamp, timestamp),
+        )
+        conn.executemany(
+            """INSERT INTO publishing_profile_accounts
+               (profile_id, platform, connection_id) VALUES (?, ?, ?)""",
+            [(profile_id, platform, connection_id) for platform, connection_id in destinations.items()],
+        )
+    return {"id": profile_id, "name": name, "destinations": destinations}
+
+
+@app.put("/api/publishing/profiles/{profile_id}")
+def update_publishing_profile(profile_id: str, body: NicheProfileRequest):
+    name = body.name.strip()
+    if not name:
+        raise HTTPException(400, "Escribe un nombre para el perfil.")
+    with db() as conn:
+        conn.execute("BEGIN IMMEDIATE")
+        profile = conn.execute(
+            "SELECT 1 FROM publishing_profiles WHERE id=?",
+            (profile_id,),
+        ).fetchone()
+        if profile is None:
+            raise HTTPException(404, "No se encontró ese perfil.")
+        if conn.execute(
+            "SELECT 1 FROM publishing_profiles WHERE name=? COLLATE NOCASE AND id<>?",
+            (name, profile_id),
+        ).fetchone():
+            raise HTTPException(409, "Ya existe un perfil con ese nombre.")
+        destinations = validated_profile_destinations(conn, body.destinations)
+        conn.execute(
+            "UPDATE publishing_profiles SET name=?, updated_at=? WHERE id=?",
+            (name, now(), profile_id),
+        )
+        conn.execute(
+            "DELETE FROM publishing_profile_accounts WHERE profile_id=?",
+            (profile_id,),
+        )
+        conn.executemany(
+            """INSERT INTO publishing_profile_accounts
+               (profile_id, platform, connection_id) VALUES (?, ?, ?)""",
+            [(profile_id, platform, connection_id) for platform, connection_id in destinations.items()],
+        )
+    return {"id": profile_id, "name": name, "destinations": destinations}
+
+
+@app.delete("/api/publishing/profiles/{profile_id}")
+def delete_publishing_profile(profile_id: str):
+    with db() as conn:
+        conn.execute("BEGIN IMMEDIATE")
+        if conn.execute(
+            "SELECT 1 FROM publishing_profiles WHERE id=?",
+            (profile_id,),
+        ).fetchone() is None:
+            raise HTTPException(404, "No se encontró ese perfil.")
+        conn.execute(
+            "DELETE FROM publishing_profile_accounts WHERE profile_id=?",
+            (profile_id,),
+        )
+        conn.execute("DELETE FROM publishing_profiles WHERE id=?", (profile_id,))
+    return {"deleted": True}
 
 
 @app.get("/api/publishing/jobs")
@@ -1284,12 +1513,45 @@ def get_publishing_jobs():
     return [publishing_job_dict(row) for row in jobs]
 
 
-@app.delete("/api/publishing/accounts/{platform}")
-def disconnect_publishing_account(platform: str):
-    if platform not in PROVIDERS:
-        raise HTTPException(404, "Plataforma no admitida")
+@app.patch("/api/publishing/accounts/{connection_id}")
+def rename_publishing_account(connection_id: str, body: PublishingAccountLabelRequest):
+    label = body.label.strip()
+    if not label:
+        raise HTTPException(400, "Escribe un nombre para la cuenta.")
     with db() as conn:
-        conn.execute("DELETE FROM publishing_accounts WHERE platform=?", (platform,))
+        changed = conn.execute(
+            "UPDATE publishing_accounts SET label=? WHERE connection_id=?",
+            (label, connection_id),
+        ).rowcount
+    if not changed:
+        raise HTTPException(404, "No se encontró esa cuenta.")
+    return {"saved": True, "connection_id": connection_id, "label": label}
+
+
+@app.delete("/api/publishing/accounts/{connection_id}")
+def disconnect_publishing_account(connection_id: str):
+    with db() as conn:
+        conn.execute("BEGIN IMMEDIATE")
+        account = conn.execute(
+            "SELECT platform FROM publishing_accounts WHERE connection_id=?",
+            (connection_id,),
+        ).fetchone()
+        if account is None:
+            raise HTTPException(404, "No se encontró esa cuenta.")
+        assigned = conn.execute(
+            "SELECT 1 FROM publishing_profile_accounts WHERE connection_id=? LIMIT 1",
+            (connection_id,),
+        ).fetchone()
+        if assigned:
+            raise HTTPException(409, "Quita esta cuenta de sus perfiles de nicho antes de desconectarla.")
+        active = conn.execute(
+            """SELECT 1 FROM publishing_jobs WHERE connection_id=?
+               AND status IN ('queued','uploading','uncertain','interrupted') LIMIT 1""",
+            (connection_id,),
+        ).fetchone()
+        if active:
+            raise HTTPException(409, "Esta cuenta tiene una publicación pendiente; resuélvela antes de desconectarla.")
+        conn.execute("DELETE FROM publishing_accounts WHERE connection_id=?", (connection_id,))
     return {"disconnected": True}
 
 
@@ -1337,8 +1599,12 @@ def delete_publishing_config(platform: str):
     if platform not in PROVIDERS:
         raise HTTPException(404, "Plataforma no admitida")
     with db() as conn:
+        if conn.execute(
+            "SELECT 1 FROM publishing_accounts WHERE platform=? LIMIT 1",
+            (platform,),
+        ).fetchone():
+            raise HTTPException(409, "Desconecta primero las cuentas de esta plataforma.")
         conn.execute("DELETE FROM publishing_config WHERE platform=?", (platform,))
-        conn.execute("DELETE FROM publishing_accounts WHERE platform=?", (platform,))
         conn.execute("DELETE FROM publishing_oauth_states WHERE platform=?", (platform,))
     return {"deleted": True}
 
@@ -1399,32 +1665,67 @@ def complete_publishing_oauth(
         credentials = publishing_credentials(platform)
         if credentials is None:
             raise PublishingError("Las credenciales de desarrollador ya no están configuradas.")
-        account = exchange_code(platform, credentials, code, verifier)
-        account_id = account.get("account_id")
-        access_token = account.get("access_token")
-        username = account.get("username")
-        if not account_id or not access_token or not username:
+        accounts = exchange_accounts(platform, credentials, code, verifier)
+        if not accounts:
             raise PublishingError("La plataforma no devolvió una cuenta conectable.")
         with db() as conn:
-            conn.execute(
-                """INSERT INTO publishing_accounts
-                   (platform, account_id, username, privacy_options, credentials, connected_at, expires_at, connection_id)
-                   VALUES (?, ?, ?, ?, ?, ?, ?, ?)
-                   ON CONFLICT(platform) DO UPDATE SET
-                     account_id=excluded.account_id, username=excluded.username,
-                     privacy_options=excluded.privacy_options, credentials=excluded.credentials,
-                     connected_at=excluded.connected_at, expires_at=excluded.expires_at,
-                     connection_id=excluded.connection_id""",
-                (
-                    platform,
-                    account_id,
-                    username,
-                    json.dumps(account.get("privacy_options", [])),
-                    protect_json(account),
-                    now(),
-                    int(account.get("expires_at", 0)), uuid.uuid4().hex,
-                ),
-            )
+            for account in accounts:
+                account_id = account.get("account_id")
+                access_token = account.get("access_token")
+                username = account.get("username")
+                if not account_id or not access_token or not username:
+                    raise PublishingError("La plataforma no devolvió una cuenta conectable.")
+                existing = None
+                if platform != "youtube":
+                    existing = conn.execute(
+                        """SELECT connection_id, username, label FROM publishing_accounts
+                           WHERE platform=? AND account_id=?""",
+                        (platform, account_id),
+                    ).fetchone()
+                if existing:
+                    connection_id = existing["connection_id"]
+                    label = username if existing["label"] == existing["username"] else existing["label"]
+                    conn.execute(
+                        """UPDATE publishing_accounts
+                           SET username=?, label=?, privacy_options=?, credentials=?,
+                               connected_at=?, expires_at=?
+                           WHERE connection_id=?""",
+                        (
+                            username,
+                            label,
+                            json.dumps(account.get("privacy_options", [])),
+                            protect_json(account),
+                            now(),
+                            int(account.get("expires_at", 0)),
+                            connection_id,
+                        ),
+                    )
+                else:
+                    connection_id = uuid.uuid4().hex
+                    if platform == "youtube":
+                        count = conn.execute(
+                            "SELECT COUNT(*) FROM publishing_accounts WHERE platform='youtube'"
+                        ).fetchone()[0]
+                        label = f"Canal de YouTube {count + 1}"
+                    else:
+                        label = username
+                    conn.execute(
+                        """INSERT INTO publishing_accounts
+                           (connection_id, platform, account_id, username, label,
+                            privacy_options, credentials, connected_at, expires_at)
+                           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+                        (
+                            connection_id,
+                            platform,
+                            account_id,
+                            username,
+                            label,
+                            json.dumps(account.get("privacy_options", [])),
+                            protect_json(account),
+                            now(),
+                            int(account.get("expires_at", 0)),
+                        ),
+                    )
     except requests.RequestException:
         print(f"Error de conexión durante la autorización de {platform}.")
         return RedirectResponse(
@@ -1487,8 +1788,8 @@ async def receive_instagram_webhook(request: Request):
 
 
 def publication_context(row):
-    account = publishing_account(row["platform"])
-    if not account or not row["connection_id"] or row["connection_id"] != account["connection_id"]:
+    account = publishing_account(row["platform"], row["connection_id"])
+    if not account or not row["connection_id"]:
         raise PublishingError("La cuenta aprobada ya no está conectada. Revisa y autoriza de nuevo.")
     credentials = publishing_credentials(row["platform"])
     if credentials is None:
@@ -1676,29 +1977,50 @@ def publish_approved_clip(body: PublishRequest):
     _, relative_file, path = performance_clip_path(body.project, body.clip_file)
     digest = file_digest(path)
 
-    accounts = {}
-    for platform in body.platforms:
-        account = publishing_account(platform)
-        if account is None:
-            raise HTTPException(409, f"Conecta primero tu cuenta de {PUBLISHING_LABELS[platform]}.")
-        options = json.loads(account["privacy_options"])
-        privacy = body.privacy.get(platform)
-        if privacy not in options:
-            raise HTTPException(
-                400,
-                f"Elige una opción de privacidad disponible para {PUBLISHING_LABELS[platform]}.",
-            )
-        if platform == "tiktok" and body.brand_content_toggle and privacy == "SELF_ONLY":
-            raise HTTPException(
-                400,
-                "TikTok no permite marcar contenido de marca como privado. Elige otra privacidad.",
-            )
-        accounts[platform] = (privacy, account["connection_id"])
-        if platform in body.connections and body.connections[platform] != account["connection_id"]:
-            raise HTTPException(409, "La cuenta cambió. Revisa el destino antes de confirmar.")
+    if set(body.connections) != set(body.platforms):
+        raise HTTPException(400, "Confirma una cuenta concreta para cada plataforma seleccionada.")
 
     with db() as conn:
         conn.execute("BEGIN IMMEDIATE")
+        profile = conn.execute(
+            "SELECT id, name FROM publishing_profiles WHERE id=?",
+            (body.profile_id,),
+        ).fetchone()
+        if profile is None:
+            raise HTTPException(409, "El perfil de nicho ya no existe. Revisa los destinos.")
+        profile_destinations = {
+            row["platform"]: row["connection_id"]
+            for row in conn.execute(
+                "SELECT platform, connection_id FROM publishing_profile_accounts WHERE profile_id=?",
+                (body.profile_id,),
+            ).fetchall()
+        }
+        accounts = {}
+        for platform in body.platforms:
+            connection_id = body.connections[platform]
+            if profile_destinations.get(platform) != connection_id:
+                raise HTTPException(409, "El perfil o sus cuentas cambiaron. Revisa los destinos antes de confirmar.")
+            account = conn.execute(
+                """SELECT connection_id, privacy_options, label FROM publishing_accounts
+                   WHERE platform=? AND connection_id=?""",
+                (platform, connection_id),
+            ).fetchone()
+            if account is None:
+                raise HTTPException(409, f"La cuenta de {PUBLISHING_LABELS[platform]} ya no está conectada.")
+            options = json.loads(account["privacy_options"])
+            privacy = body.privacy.get(platform)
+            if privacy not in options:
+                raise HTTPException(
+                    400,
+                    f"Elige una opción de privacidad disponible para {PUBLISHING_LABELS[platform]}.",
+                )
+            if platform == "tiktok" and body.brand_content_toggle and privacy == "SELF_ONLY":
+                raise HTTPException(
+                    400,
+                    "TikTok no permite marcar contenido de marca como privado. Elige otra privacidad.",
+                )
+            accounts[platform] = (privacy, connection_id, account["label"])
+
         existing = conn.execute(
             "SELECT * FROM publishing_jobs WHERE request_id=? ORDER BY platform",
             (body.request_id,),
@@ -1714,6 +2036,8 @@ def publish_approved_clip(body: PublishRequest):
                     or row["title"] != body.title.strip()
                     or row["caption"] != body.caption.strip()
                     or row["privacy"] != accounts[row["platform"]][0]
+                    or row["profile_id"] != body.profile_id
+                    or row["connection_id"] != accounts[row["platform"]][1]
                     or bool(row["brand_content_toggle"]) != (
                         body.brand_content_toggle if row["platform"] == "tiktok" else False
                     )
@@ -1726,21 +2050,14 @@ def publish_approved_clip(body: PublishRequest):
                 raise HTTPException(409, "Este identificador ya se usó con otra publicación.")
             return {"jobs": [row["id"] for row in existing], "approved": True}
 
-        for platform, (privacy, connection_id) in accounts.items():
-            current = conn.execute("SELECT connection_id FROM publishing_accounts WHERE platform=?", (platform,)).fetchone()
-            if not current or connection_id != current["connection_id"]:
-                raise HTTPException(409, "La cuenta cambió. Revisa el destino antes de confirmar.")
-            if connection_id is None:  # Upgrade a legacy connection before binding the approval.
-                connection_id = uuid.uuid4().hex
-                conn.execute("UPDATE publishing_accounts SET connection_id=? WHERE platform=?", (connection_id, platform))
-                accounts[platform] = (privacy, connection_id)
+        for platform, (_, connection_id, _) in accounts.items():
             active = conn.execute(
                 """SELECT 1 FROM publishing_jobs
-                   WHERE project=? AND clip_file=? AND clip_id=? AND platform=?
+                   WHERE project=? AND clip_file=? AND clip_id=? AND platform=? AND connection_id=?
                      AND (status IN ('queued','uploading','uncertain')
                           OR (status='interrupted' AND connection_id IS NOT NULL))
                    LIMIT 1""",
-                (body.project, body.clip_file, body.clip_id, platform),
+                (body.project, relative_file.as_posix(), body.clip_id, platform, connection_id),
             ).fetchone()
             if active:
                 raise HTTPException(
@@ -1755,8 +2072,9 @@ def publish_approved_clip(body: PublishRequest):
                 """INSERT INTO publishing_jobs
                    (id, request_id, platform, project, clip_file, clip_id, title, caption,
                     privacy, status, created_at, updated_at,
-                    brand_content_toggle, brand_organic_toggle, connection_id, file_digest)
-                   VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'queued', ?, ?, ?, ?, ?, ?)""",
+                    brand_content_toggle, brand_organic_toggle, connection_id, file_digest,
+                    profile_id, profile_name, destination_label)
+                   VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'queued', ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
                 (
                     job_id,
                     body.request_id,
@@ -1772,6 +2090,7 @@ def publish_approved_clip(body: PublishRequest):
                     int(body.brand_content_toggle if platform == "tiktok" else False),
                     int(body.brand_organic_toggle if platform == "tiktok" else False),
                     accounts[platform][1], digest,
+                    body.profile_id, profile["name"], accounts[platform][2],
                 ),
             )
             created.append(job_id)

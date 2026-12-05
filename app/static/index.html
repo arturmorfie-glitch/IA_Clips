@@ -6,7 +6,7 @@
   <meta name="theme-color" content="#080a10">
   <meta name="description" content="ViralClip Studio convierte tus vídeos en clips verticales listos para publicar.">
   <title>ViralClip Studio</title>
-  <link rel="stylesheet" href="/static/styles.css?v=collections-1">
+  <link rel="stylesheet" href="/static/styles.css?v=niche-profiles-2">
 </head>
 <body>
   <aside class="sidebar" aria-label="Navegación principal">
@@ -251,6 +251,25 @@
           <div class="empty-state"><span>◈</span><p>Cargando conexiones seguras…</p></div>
         </div>
 
+        <section class="publishing-profiles" aria-label="Perfiles de nicho">
+          <div class="performance-panel-heading">
+            <div>
+              <p class="eyebrow">ORGANIZA TUS CUENTAS</p>
+              <h4>Perfiles de nicho</h4>
+              <p class="section-description">Agrupa una cuenta por plataforma para cada marca o tema. La publicación siempre queda ligada a la cuenta elegida.</p>
+            </div>
+          </div>
+          <form id="nicheProfileCreateForm" class="niche-profile-create">
+            <label class="performance-field">Nombre del perfil
+              <input id="nicheProfileName" type="text" maxlength="60" placeholder="Ej. Finanzas, Cocina, Gaming" required>
+            </label>
+            <button class="secondary-button" type="submit">Crear perfil</button>
+          </form>
+          <div id="nicheProfiles" class="niche-profile-list">
+            <div class="empty-state"><span>◇</span><p>Cargando perfiles…</p></div>
+          </div>
+        </section>
+
         <div class="publishing-disclosure">
           <strong>Antes de publicar</strong>
           <p>Al confirmar, el archivo seleccionado se enviará a la plataforma indicada. Revisa privacidad, cuenta, título y descripción. Los permisos, límites y aprobaciones dependen de cada plataforma.</p>
@@ -262,6 +281,9 @@
             <span class="activity-badge"><span></span> NADA SE SUBE SIN TU CONFIRMACIÓN</span>
           </div>
           <div class="publishing-fields">
+            <label class="performance-field field-wide">Perfil de nicho
+              <select id="publishingProfile" required></select>
+            </label>
             <label class="performance-field field-wide">Clip de la biblioteca
               <select id="publishingClip" required></select>
             </label>
@@ -393,6 +415,6 @@
   </main>
 
   <div class="toast" id="toast" role="status" aria-live="polite"></div>
-  <script src="/static/app.js?v=collections-1"></script>
+  <script src="/static/app.js?v=niche-profiles-2"></script>
 </body>
 </html>

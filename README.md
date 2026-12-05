@@ -86,7 +86,9 @@ Con el acceso directo anterior, todas estas carpetas están dentro de `C:\viralc
 
 **Rendimiento → Centro de publicación** conecta YouTube, TikTok o Instagram mediante su pantalla de autorización. Necesitas configurar una aplicación de desarrollador en el servicio correspondiente. Usa exactamente la dirección de retorno (*callback*) que muestra el panel. Los permisos y la visibilidad final los decide cada plataforma; por ejemplo, subir a YouTube no obliga al servicio a clasificar el vídeo como Short.
 
-Elige el archivo, revisa título, descripción, cuenta y privacidad, y confirma. **No hay publicación automática ni programada.** Si cambias la conexión antes del envío, una aprobación anterior no se transfiere a la cuenta nueva. Si la entrega se interrumpe, usa **Verificar estado**; en YouTube puedes reanudar la misma sesión si continúa válida. En TikTok e Instagram, la verificación consulta el estado sin volver a subir el MP4.
+Puedes conectar varias cuentas por plataforma y cambiarles el nombre visible para reconocerlas. En **Perfiles de nicho**, crea un perfil por marca o tema y asigna la cuenta exacta que usará cada plataforma; una cuenta no se desconecta mientras siga asignada a un perfil. YouTube empieza con un nombre genérico, así que cámbialo para distinguir tus canales.
+
+Al publicar, selecciona el perfil y revisa título, descripción, cuenta y privacidad. ViralClip valida y guarda el perfil y la conexión concreta junto con cada trabajo; cambiar un perfil después no redirige una publicación ya aprobada. **No hay publicación automática ni programada.** Si la entrega se interrumpe, usa **Verificar estado**; en YouTube puedes reanudar la misma sesión si continúa válida. En TikTok e Instagram, la verificación consulta el estado sin volver a subir el MP4.
 
 ### Instagram: solo si quieres conectar esa red
 

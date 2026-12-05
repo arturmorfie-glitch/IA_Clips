@@ -166,6 +166,44 @@ class OAuthAndStorageTests(unittest.TestCase):
             "id,name,access_token,instagram_business_account{id,username}",
         )
 
+    def test_instagram_exchange_returns_all_linked_professional_accounts(self):
+        pages_response = response({
+            "data": [
+                {
+                    "id": "page-one",
+                    "name": "Page One",
+                    "access_token": "page-token-one",
+                    "instagram_business_account": {"id": "instagram-one", "username": "creator-one"},
+                },
+                {
+                    "id": "page-two",
+                    "name": "Page Two",
+                    "access_token": "page-token-two",
+                    "instagram_business_account": {"id": "instagram-two", "username": "creator-two"},
+                },
+            ]
+        })
+        with patch.dict(os.environ, {"VIRALCLIP_PUBLIC_BASE_URL": "https://tunnel.example"}), patch.object(
+            publishing,
+            "_post_token",
+            return_value={"access_token": "short-user-token"},
+        ), patch.object(
+            publishing.requests,
+            "get",
+            side_effect=[response({"access_token": "long-user-token"}), pages_response],
+        ):
+            accounts = publishing.exchange_accounts(
+                "instagram",
+                {"app_id": "meta-app-id", "app_secret": "meta-app-secret"},
+                "authorization-code",
+                "unused-verifier",
+            )
+
+        self.assertEqual(
+            [(account["account_id"], account["username"]) for account in accounts],
+            [("instagram-one", "creator-one"), ("instagram-two", "creator-two")],
+        )
+
     def test_instagram_facebook_login_exchange_rejects_pages_without_linked_account(self):
         with patch.object(
             publishing,
@@ -543,9 +581,19 @@ class ExplicitApprovalTests(unittest.TestCase):
         with api.db() as conn:
             conn.execute(
                 """INSERT INTO publishing_accounts
-                   (platform, account_id, username, privacy_options, credentials, connected_at)
-                   VALUES ('youtube', 'channel-id', 'Canal de prueba', '["private","public"]', ?, ?)""",
+                   (connection_id, platform, account_id, username, label, privacy_options,
+                    credentials, connected_at)
+                   VALUES ('youtube-primary', 'youtube', 'channel-id', 'Canal de prueba',
+                           'Canal de prueba', '["private","public"]', ?, ?)""",
                 (b"encrypted-token", api.now()),
+            )
+            conn.execute(
+                "INSERT INTO publishing_profiles(id, name, created_at, updated_at) VALUES (?, ?, ?, ?)",
+                ("profile-a", "General", api.now(), api.now()),
+            )
+            conn.execute(
+                """INSERT INTO publishing_profile_accounts(profile_id, platform, connection_id)
+                   VALUES ('profile-a', 'youtube', 'youtube-primary')"""
             )
 
     def tearDown(self):
@@ -565,9 +613,104 @@ class ExplicitApprovalTests(unittest.TestCase):
             "caption": "Descripción",
             "privacy": {"youtube": "private"},
             "confirmed": True,
+            "profile_id": "profile-a",
         }
         data.update(changes)
+        if "connections" not in changes:
+            with api.db() as conn:
+                data["connections"] = {
+                    platform: row["connection_id"]
+                    for platform in data["platforms"]
+                    if (row := conn.execute(
+                        """SELECT connection_id FROM publishing_profile_accounts
+                           WHERE profile_id=? AND platform=?""",
+                        (data["profile_id"], platform),
+                    ).fetchone()) is not None
+                }
         return api.PublishRequest(**data)
+
+    def add_account(self, platform, connection_id, account_id, username, privacy_options, assign=True):
+        with api.db() as conn:
+            conn.execute(
+                """INSERT INTO publishing_accounts
+                   (connection_id, platform, account_id, username, label, privacy_options,
+                    credentials, connected_at)
+                   VALUES (?, ?, ?, ?, ?, ?, ?, ?)""",
+                (
+                    connection_id,
+                    platform,
+                    account_id,
+                    username,
+                    username,
+                    json.dumps(privacy_options),
+                    b"encrypted-token",
+                    api.now(),
+                ),
+            )
+            if assign:
+                conn.execute(
+                    """INSERT OR REPLACE INTO publishing_profile_accounts
+                       (profile_id, platform, connection_id) VALUES ('profile-a', ?, ?)""",
+                    (platform, connection_id),
+                )
+
+    def test_niche_profile_publishes_to_its_exact_account_and_snapshots_identity(self):
+        self.add_account(
+            "youtube",
+            "youtube-secondary",
+            "channel-two",
+            "Canal secundario",
+            ["private", "public"],
+            assign=False,
+        )
+        profile = api.create_publishing_profile(api.NicheProfileRequest(
+            name="Gaming",
+            destinations={"youtube": "youtube-secondary"},
+        ))
+        general_request = self.request()
+        niche_request = self.request(profile_id=profile["id"])
+        with patch("api.threading.Thread"), patch.object(api, "publishing_queue", []), \
+                patch.object(api, "publishing_worker_running", False):
+            general = api.publish_approved_clip(general_request)
+            niche = api.publish_approved_clip(niche_request)
+
+        with api.db() as conn:
+            rows = conn.execute(
+                """SELECT request_id, profile_id, profile_name, connection_id, destination_label
+                   FROM publishing_jobs ORDER BY created_at"""
+            ).fetchall()
+        self.assertEqual(len(general["jobs"]) + len(niche["jobs"]), 2)
+        self.assertEqual(
+            {
+                row["profile_name"]: (row["connection_id"], row["destination_label"])
+                for row in rows
+            },
+            {
+                "General": ("youtube-primary", "Canal de prueba"),
+                "Gaming": ("youtube-secondary", "Canal secundario"),
+            },
+        )
+
+    def test_publication_rejects_an_account_not_assigned_to_the_selected_profile(self):
+        self.add_account(
+            "youtube",
+            "youtube-secondary",
+            "channel-two",
+            "Canal secundario",
+            ["private", "public"],
+            assign=False,
+        )
+        profile = api.create_publishing_profile(api.NicheProfileRequest(
+            name="Gaming",
+            destinations={"youtube": "youtube-secondary"},
+        ))
+        with self.assertRaises(HTTPException) as raised:
+            api.publish_approved_clip(self.request(
+                profile_id=profile["id"],
+                connections={"youtube": "youtube-primary"},
+            ))
+
+        self.assertEqual(raised.exception.status_code, 409)
 
     def test_publication_requires_explicit_confirmation(self):
         with self.assertRaises(ValidationError):
@@ -711,13 +854,7 @@ class ExplicitApprovalTests(unittest.TestCase):
         self.assertEqual(raised.exception.status_code, 403)
 
     def test_tiktok_brand_content_cannot_be_submitted_as_private(self):
-        with api.db() as conn:
-            conn.execute(
-                """INSERT INTO publishing_accounts
-                   (platform, account_id, username, privacy_options, credentials, connected_at)
-                   VALUES ('tiktok', 'open-id', 'Cuenta TikTok', '["SELF_ONLY"]', ?, ?)""",
-                (b"encrypted-token", api.now()),
-            )
+        self.add_account("tiktok", "tiktok-primary", "open-id", "Cuenta TikTok", ["SELF_ONLY"])
 
         with self.assertRaises(HTTPException) as raised:
             api.publish_approved_clip(self.request(
@@ -730,14 +867,13 @@ class ExplicitApprovalTests(unittest.TestCase):
         self.assertIn("no permite marcar contenido de marca como privado", raised.exception.detail)
 
     def test_tiktok_commercial_disclosures_are_persisted_for_the_worker(self):
-        with api.db() as conn:
-            conn.execute(
-                """INSERT INTO publishing_accounts
-                   (platform, account_id, username, privacy_options, credentials, connected_at)
-                   VALUES ('tiktok', 'open-id', 'Cuenta TikTok',
-                           '["SELF_ONLY","PUBLIC_TO_EVERYONE"]', ?, ?)""",
-                (b"encrypted-token", api.now()),
-            )
+        self.add_account(
+            "tiktok",
+            "tiktok-primary",
+            "open-id",
+            "Cuenta TikTok",
+            ["SELF_ONLY", "PUBLIC_TO_EVERYONE"],
+        )
 
         request = self.request(
             platforms=["tiktok"],
@@ -795,6 +931,57 @@ class ExplicitApprovalTests(unittest.TestCase):
 
         self.assertIn("brand_content_toggle", columns)
         self.assertIn("brand_organic_toggle", columns)
+
+    def test_legacy_single_account_table_migrates_without_losing_credentials(self):
+        legacy_db = Path(self.temp_dir.name) / "legacy-accounts.sqlite"
+        conn = sqlite3.connect(legacy_db)
+        try:
+            conn.execute("""CREATE TABLE publishing_accounts (
+                platform TEXT PRIMARY KEY,
+                account_id TEXT NOT NULL,
+                username TEXT NOT NULL,
+                privacy_options TEXT NOT NULL,
+                credentials BLOB NOT NULL,
+                connected_at TEXT NOT NULL,
+                expires_at INTEGER NOT NULL DEFAULT 0,
+                connection_id TEXT
+            )""")
+            conn.execute(
+                """INSERT INTO publishing_accounts
+                   (platform, account_id, username, privacy_options, credentials,
+                    connected_at, connection_id)
+                   VALUES ('youtube', 'legacy-channel', 'Canal legado', '["private"]',
+                           X'6c6567616379', '2025-01-01', 'legacy-connection')"""
+            )
+            conn.commit()
+        finally:
+            conn.close()
+        current_db = api.DB
+        try:
+            api.DB = legacy_db
+            api.init_db()
+            with api.db() as conn:
+                account = conn.execute(
+                    "SELECT connection_id, username, label, credentials FROM publishing_accounts"
+                ).fetchone()
+                primary_key = [
+                    row["name"] for row in conn.execute(
+                        "PRAGMA table_info(publishing_accounts)"
+                    ).fetchall() if row["pk"]
+                ]
+                profile = conn.execute(
+                    """SELECT p.name, pa.connection_id FROM publishing_profiles p
+                       JOIN publishing_profile_accounts pa ON pa.profile_id=p.id
+                       WHERE pa.platform='youtube'"""
+                ).fetchone()
+        finally:
+            api.DB = current_db
+
+        self.assertEqual(primary_key, ["connection_id"])
+        self.assertEqual(account["connection_id"], "legacy-connection")
+        self.assertEqual(account["label"], "Canal legado")
+        self.assertEqual(account["credentials"], b"legacy")
+        self.assertEqual((profile["name"], profile["connection_id"]), ("General", "legacy-connection"))
 
     def test_approval_is_idempotent_and_blocks_parallel_duplicate_uploads(self):
         request_id = str(uuid.uuid4())

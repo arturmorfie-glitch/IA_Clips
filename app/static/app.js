@@ -3,6 +3,7 @@ const state = {
   performanceRecords: [],
   publishingClips: [],
   publishingProviders: [],
+  publishingProfiles: [],
   publishingSelectedKey: "",
   jobs: [],
   jobsSignature: "",
@@ -573,6 +574,7 @@ function renderPublishingProviders(providers) {
   const container = document.getElementById("publishingProviders");
   container.replaceChildren();
   providers.forEach(provider => {
+    const accounts = provider.accounts || [];
     const card = publishingElement("article", "publishing-provider");
     const header = publishingElement("div", "publishing-provider-heading");
     const identity = publishingElement("div");
@@ -581,18 +583,43 @@ function renderPublishingProviders(providers) {
       publishingElement(
         "small",
         "",
-        provider.account
-          ? `Conectada como ${provider.account.username}`
+        accounts.length
+          ? `${accounts.length} cuenta${accounts.length === 1 ? "" : "s"} conectada${accounts.length === 1 ? "" : "s"}`
           : provider.configured ? "Credenciales guardadas · cuenta pendiente" : "Configura tu aplicación de desarrollador"
       )
     );
     const badge = publishingElement(
       "span",
-      `provider-status ${provider.connected ? "connected" : ""}`,
-      provider.connected ? "CONECTADA" : provider.configured ? "LISTA PARA AUTORIZAR" : "CONFIGURAR"
+      `provider-status ${accounts.length ? "connected" : ""}`,
+      accounts.length ? `${accounts.length} ${accounts.length === 1 ? "CUENTA" : "CUENTAS"}` : provider.configured ? "LISTA PARA AUTORIZAR" : "CONFIGURAR"
     );
     header.append(identity, badge);
     card.append(header);
+
+    if (accounts.length) {
+      const accountList = publishingElement("div", "provider-account-list");
+      accounts.forEach(account => {
+        const accountForm = publishingElement("form", "provider-account-form");
+        accountForm.dataset.connectionId = account.connection_id;
+        const field = publishingElement("label", "provider-config-field", "Nombre para identificarla");
+        const input = document.createElement("input");
+        input.name = "label";
+        input.value = account.label || account.username;
+        input.maxLength = 100;
+        input.required = true;
+        field.append(input, publishingElement("small", "", `Cuenta conectada: ${account.username}`));
+        const actions = publishingElement("div", "provider-account-actions");
+        const saveLabel = publishingElement("button", "secondary-button", "Guardar nombre");
+        saveLabel.type = "submit";
+        const disconnect = publishingElement("button", "secondary-button", "Desconectar");
+        disconnect.type = "button";
+        disconnect.dataset.disconnect = account.connection_id;
+        actions.append(saveLabel, disconnect);
+        accountForm.append(field, actions);
+        accountList.append(accountForm);
+      });
+      card.append(accountList);
+    }
 
     const credentialForm = publishingElement("form", "provider-config-form");
     credentialForm.dataset.platform = provider.platform;
@@ -647,16 +674,14 @@ function renderPublishingProviders(providers) {
     const save = publishingElement("button", "secondary-button", provider.configured ? "Guardar credenciales" : "Guardar aplicación");
     save.type = "submit";
     actions.append(save);
-    if (provider.configured && !provider.connected) {
-      const connect = publishingElement("a", "secondary-button", "Autorizar cuenta");
+    if (provider.configured) {
+      const connect = publishingElement(
+        "a",
+        "secondary-button",
+        accounts.length ? "Conectar otra cuenta" : "Autorizar cuenta"
+      );
       connect.href = `/api/publishing/oauth/${encodeURIComponent(provider.platform)}/start`;
       actions.append(connect);
-    }
-    if (provider.connected) {
-      const disconnect = publishingElement("button", "secondary-button", "Desconectar");
-      disconnect.type = "button";
-      disconnect.dataset.disconnect = provider.platform;
-      actions.append(disconnect);
     }
     credentialForm.append(actions);
     card.append(credentialForm);
@@ -680,36 +705,144 @@ function renderPublishingProviders(providers) {
   container.querySelectorAll(".provider-config-form").forEach(form => {
     form.addEventListener("submit", saveProviderCredentials);
   });
+  container.querySelectorAll(".provider-account-form").forEach(form => {
+    form.addEventListener("submit", savePublishingAccountLabel);
+  });
   container.querySelectorAll("[data-disconnect]").forEach(button => {
     button.addEventListener("click", disconnectProvider);
   });
 }
 
-function renderPublishingDestinations(providers) {
+function publishingAccountName(account) {
+  const label = account.label || account.username;
+  return label === account.username ? label : `${label} · ${account.username}`;
+}
+
+function renderPublishingProfiles(profiles, providers) {
+  const container = document.getElementById("nicheProfiles");
+  container.replaceChildren();
+  if (!profiles.length) {
+    const empty = publishingElement("div", "empty-state");
+    empty.append(
+      publishingElement("span", "", "◇"),
+      publishingElement("p", "", "Crea tu primer perfil y asígnale las cuentas que usará cada nicho.")
+    );
+    container.append(empty);
+    return;
+  }
+  profiles.forEach(profile => {
+    const form = publishingElement("form", "niche-profile-card");
+    form.dataset.profileId = profile.id;
+    const heading = publishingElement("div", "niche-profile-heading");
+    const nameField = publishingElement("label", "provider-config-field", "Nombre del perfil");
+    const nameInput = document.createElement("input");
+    nameInput.name = "name";
+    nameInput.value = profile.name;
+    nameInput.maxLength = 60;
+    nameInput.required = true;
+    nameField.append(nameInput);
+    heading.append(nameField, publishingElement("span", "profile-destination-count",
+      `${Object.keys(profile.destinations || {}).length} destinos asignados`));
+    form.append(heading);
+
+    const destinations = publishingElement("div", "niche-profile-destinations");
+    providers.forEach(provider => {
+      const field = publishingElement("label", "provider-config-field", provider.label);
+      const select = document.createElement("select");
+      select.dataset.profilePlatform = provider.platform;
+      const placeholder = document.createElement("option");
+      placeholder.value = "";
+      placeholder.textContent = "Sin cuenta asignada";
+      select.append(placeholder);
+      (provider.accounts || []).forEach(account => {
+        const option = document.createElement("option");
+        option.value = account.connection_id;
+        option.textContent = publishingAccountName(account);
+        select.append(option);
+      });
+      select.value = profile.destinations?.[provider.platform] || "";
+      field.append(select);
+      destinations.append(field);
+    });
+    form.append(destinations);
+    const actions = publishingElement("div", "niche-profile-actions");
+    const save = publishingElement("button", "secondary-button", "Guardar perfil");
+    save.type = "submit";
+    const remove = publishingElement("button", "secondary-button", "Eliminar");
+    remove.type = "button";
+    remove.dataset.deleteProfile = profile.id;
+    actions.append(save, remove);
+    form.append(actions);
+    container.append(form);
+  });
+  container.querySelectorAll(".niche-profile-card").forEach(form => {
+    form.addEventListener("submit", saveNicheProfile);
+  });
+  container.querySelectorAll("[data-delete-profile]").forEach(button => {
+    button.addEventListener("click", deleteNicheProfile);
+  });
+}
+
+function renderPublishingProfileSelect(profiles) {
+  const select = document.getElementById("publishingProfile");
+  const selectedId = select.value;
+  select.replaceChildren();
+  const placeholder = document.createElement("option");
+  placeholder.value = "";
+  placeholder.textContent = profiles.length ? "Selecciona un perfil…" : "Crea primero un perfil de nicho";
+  placeholder.disabled = true;
+  placeholder.selected = true;
+  select.append(placeholder);
+  profiles.forEach(profile => {
+    const option = document.createElement("option");
+    option.value = profile.id;
+    option.textContent = profile.name;
+    select.append(option);
+  });
+  select.value = profiles.some(profile => profile.id === selectedId)
+    ? selectedId
+    : profiles[0]?.id || "";
+}
+
+function renderPublishingDestinations(providers, profiles) {
   const container = document.getElementById("publishingDestinations");
   container.replaceChildren();
+  const profileId = document.getElementById("publishingProfile").value;
+  const profile = profiles.find(item => item.id === profileId);
+  if (!profile) {
+    container.append(publishingElement("p", "publishing-destination-empty",
+      "Selecciona un perfil para ver sus cuentas asignadas."));
+    updatePublishButton();
+    return;
+  }
   providers.forEach(provider => {
+    const connectionId = profile.destinations?.[provider.platform];
+    const account = (provider.accounts || []).find(item => item.connection_id === connectionId);
     const row = publishingElement("div", "publishing-destination");
     const label = publishingElement("label", "publishing-destination-check");
     const checkbox = document.createElement("input");
     checkbox.type = "checkbox";
     checkbox.value = provider.platform;
     checkbox.dataset.publishPlatform = provider.platform;
-    checkbox.disabled = !provider.connected;
-    label.append(checkbox, publishingElement("span", "", provider.label));
+    checkbox.dataset.connectionId = account?.connection_id || "";
+    checkbox.disabled = !account;
+    label.append(
+      checkbox,
+      publishingElement("span", "", account
+        ? `${provider.label} · ${publishingAccountName(account)}`
+        : `${provider.label} · sin cuenta asignada`)
+    );
     const privacyLabel = publishingElement("label", "publishing-privacy", "Privacidad");
     const privacy = document.createElement("select");
     privacy.dataset.publishPrivacy = provider.platform;
-    privacy.disabled = !provider.connected;
-    const options = provider.account?.privacy_options || [];
-    if (provider.platform === "tiktok") {
-      const placeholder = document.createElement("option");
-      placeholder.value = "";
-      placeholder.textContent = "Selecciona privacidad";
-      placeholder.disabled = true;
-      placeholder.selected = true;
-      privacy.append(placeholder);
-    }
+    privacy.disabled = !account;
+    const options = account?.privacy_options || [];
+    const placeholder = document.createElement("option");
+    placeholder.value = "";
+    placeholder.textContent = "Selecciona privacidad";
+    placeholder.disabled = true;
+    placeholder.selected = true;
+    privacy.append(placeholder);
     options.forEach(value => {
       const option = document.createElement("option");
       option.value = value;
@@ -725,8 +858,8 @@ function renderPublishingDestinations(providers) {
       }[value] || value;
       privacy.append(option);
     });
-    if (provider.platform !== "tiktok" && options.includes("private")) {
-      privacy.value = "private";
+    if (account && provider.platform !== "tiktok") {
+      privacy.value = options.includes("private") ? "private" : options[0] || "";
     }
     privacyLabel.append(privacy);
     row.append(label, privacyLabel);
@@ -794,7 +927,7 @@ function renderPublishingJobs(jobs) {
     );
     const main = publishingElement("div", "publishing-job-main");
     main.append(
-      publishingElement("strong", "", `${job.platform_label} · ${job.title}`),
+      publishingElement("strong", "", `${job.profile_name || "Perfil anterior"} · ${job.platform_label} · ${job.destination_label || "Cuenta vinculada"} · ${job.title}`),
       publishingElement("small", "", `${job.project} / ${job.clip_file} · ${formatDate(job.created_at.slice(0, 10))}`)
     );
     if (job.error) main.append(publishingElement("small", "publishing-job-error", job.error));
@@ -827,8 +960,11 @@ async function loadPublishing() {
     if (!response.ok) throw new Error(responseError(data, "No se pudo cargar el Centro de publicación"));
     state.publishingClips = data.clips;
     state.publishingProviders = data.providers;
+    state.publishingProfiles = data.profiles || [];
     renderPublishingProviders(data.providers);
-    renderPublishingDestinations(data.providers);
+    renderPublishingProfiles(state.publishingProfiles, data.providers);
+    renderPublishingProfileSelect(state.publishingProfiles);
+    renderPublishingDestinations(data.providers, state.publishingProfiles);
     renderPublishingJobs(data.jobs);
 
     const select = document.getElementById("publishingClip");
@@ -851,8 +987,16 @@ async function loadPublishing() {
       select.value = selectedKey;
     }
     select.onchange = prefillPublishingMetadata;
+    const profileSelect = document.getElementById("publishingProfile");
+    profileSelect.onchange = () => {
+      document.getElementById("publishingConsent").checked = false;
+      renderPublishingDestinations(state.publishingProviders, state.publishingProfiles);
+      updatePublishingDisclosure();
+      updatePublishButton();
+    };
     document.getElementById("publishingConsent").onchange = updatePublishButton;
     document.getElementById("publishingForm").onsubmit = submitApprovedPublication;
+    document.getElementById("nicheProfileCreateForm").onsubmit = createNicheProfile;
     document.getElementById("publishingTitle").oninput = updatePublishButton;
     document.getElementById("publishingCommercialDisclosure").onchange = updatePublishingDisclosure;
     document.getElementById("publishingOwnBrand").onchange = updatePublishingDisclosure;
@@ -988,13 +1132,116 @@ async function saveProviderCredentials(event) {
   }
 }
 
-async function disconnectProvider(event) {
-  const button = event.currentTarget;
-  const platform = button.dataset.disconnect;
-  if (!window.confirm(`¿Desconectar ${platform}? Se borrará de este equipo el token guardado; no se revocará desde la plataforma.`)) return;
+async function savePublishingAccountLabel(event) {
+  event.preventDefault();
+  const form = event.currentTarget;
+  const button = form.querySelector('button[type="submit"]');
   button.disabled = true;
   try {
-    const response = await fetch(`/api/publishing/accounts/${encodeURIComponent(platform)}`, { method: "DELETE" });
+    const response = await fetch(`/api/publishing/accounts/${encodeURIComponent(form.dataset.connectionId)}`, {
+      method: "PATCH",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ label: new FormData(form).get("label") }),
+    });
+    const data = await response.json();
+    if (!response.ok) throw new Error(responseError(data, "No se pudo actualizar el nombre de la cuenta"));
+    toast("Nombre de cuenta actualizado");
+    await loadPublishing();
+  } catch (error) {
+    toast(error.message);
+    button.disabled = false;
+  }
+}
+
+function nicheProfilePayload(form) {
+  const destinations = {};
+  form.querySelectorAll("[data-profile-platform]").forEach(select => {
+    if (select.value) destinations[select.dataset.profilePlatform] = select.value;
+  });
+  return {
+    name: new FormData(form).get("name"),
+    destinations,
+  };
+}
+
+async function createNicheProfile(event) {
+  event.preventDefault();
+  const form = event.currentTarget;
+  const button = form.querySelector('button[type="submit"]');
+  button.disabled = true;
+  try {
+    const response = await fetch("/api/publishing/profiles", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        name: document.getElementById("nicheProfileName").value,
+        destinations: {},
+      }),
+    });
+    const data = await response.json();
+    if (!response.ok) throw new Error(responseError(data, "No se pudo crear el perfil"));
+    form.reset();
+    await loadPublishing();
+    const select = document.getElementById("publishingProfile");
+    select.value = data.id;
+    renderPublishingDestinations(state.publishingProviders, state.publishingProfiles);
+    updatePublishButton();
+    toast("Perfil creado; ahora asígnale sus cuentas");
+  } catch (error) {
+    toast(error.message);
+  } finally {
+    button.disabled = false;
+  }
+}
+
+async function saveNicheProfile(event) {
+  event.preventDefault();
+  const form = event.currentTarget;
+  const button = form.querySelector('button[type="submit"]');
+  button.disabled = true;
+  try {
+    const response = await fetch(`/api/publishing/profiles/${encodeURIComponent(form.dataset.profileId)}`, {
+      method: "PUT",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(nicheProfilePayload(form)),
+    });
+    const data = await response.json();
+    if (!response.ok) throw new Error(responseError(data, "No se pudo guardar el perfil"));
+    await loadPublishing();
+    toast("Perfil de nicho actualizado");
+  } catch (error) {
+    toast(error.message);
+    button.disabled = false;
+  }
+}
+
+async function deleteNicheProfile(event) {
+  const button = event.currentTarget;
+  const profileId = button.dataset.deleteProfile;
+  if (!window.confirm("¿Eliminar este perfil? Las publicaciones anteriores conservarán su historial.")) return;
+  button.disabled = true;
+  try {
+    const response = await fetch(`/api/publishing/profiles/${encodeURIComponent(profileId)}`, {
+      method: "DELETE",
+    });
+    const data = await response.json();
+    if (!response.ok) throw new Error(responseError(data, "No se pudo eliminar el perfil"));
+    await loadPublishing();
+    toast("Perfil eliminado");
+  } catch (error) {
+    toast(error.message);
+    button.disabled = false;
+  }
+}
+
+async function disconnectProvider(event) {
+  const button = event.currentTarget;
+  const connectionId = button.dataset.disconnect;
+  const label = button.closest(".provider-account-form")?.querySelector('input[name="label"]')?.value || "esta cuenta";
+  if (!window.confirm(`¿Desconectar ${label}? Primero debe quitarse de sus perfiles de nicho. El token se borrará de este equipo, pero no se revocará en la plataforma.`)) return;
+  button.disabled = true;
+  try {
+    const response = await fetch(`/api/publishing/accounts/${encodeURIComponent(connectionId)}`, { method: "DELETE" });
     const data = await response.json();
     if (!response.ok) throw new Error(responseError(data, "No se pudo desconectar la cuenta"));
     toast("Token eliminado de este equipo");
@@ -1009,7 +1256,7 @@ function updatePublishButton() {
   const selectedPlatforms = [...document.querySelectorAll("[data-publish-platform]:checked")];
   const hasPrivacy = selectedPlatforms.every(input => {
     const privacy = document.querySelector(`[data-publish-privacy="${input.value}"]`);
-    return privacy && privacy.value;
+    return privacy && privacy.value && input.dataset.connectionId;
   });
   const tiktokSelected = selectedPlatforms.some(input => input.value === "tiktok");
   const disclosureEnabled = document.getElementById("publishingCommercialDisclosure").checked;
@@ -1020,6 +1267,7 @@ function updatePublishButton() {
   const validBrandedPrivacy = !tiktokSelected || !thirdPartyBrand || tiktokPrivacy !== "SELF_ONLY";
   document.getElementById("publishButton").disabled = !(
     document.getElementById("publishingClip").value
+    && document.getElementById("publishingProfile").value
     && document.getElementById("publishingTitle").value.trim()
     && selectedPlatforms.length
     && hasPrivacy
@@ -1036,20 +1284,28 @@ async function submitApprovedPublication(event) {
     performanceClipKey(clip.project, clip.clip_file, clip.clip_id) === select.value
   );
   const platforms = [...document.querySelectorAll("[data-publish-platform]:checked")].map(input => input.value);
-  if (!selected || !platforms.length || !document.getElementById("publishingConsent").checked) return;
-  const destinations = platforms.map(platform =>
-    state.publishingProviders.find(provider => provider.platform === platform)
+  const profileId = document.getElementById("publishingProfile").value;
+  const profile = state.publishingProfiles.find(item => item.id === profileId);
+  if (!selected || !profile || !platforms.length || !document.getElementById("publishingConsent").checked) return;
+  const selections = [...document.querySelectorAll("[data-publish-platform]:checked")];
+  const destinations = selections.map(input => {
+    const provider = state.publishingProviders.find(item => item.platform === input.value);
+    const account = provider?.accounts.find(item => item.connection_id === input.dataset.connectionId);
+    return provider && account ? { provider, account } : null;
+  });
+  if (destinations.some(destination => !destination)) return;
+  const names = destinations.map(({ provider, account }) =>
+    `${provider.label} · ${publishingAccountName(account)}`
   );
-  const names = destinations.map(provider => provider.label + " · " + (provider.account?.username || ""));
-  const connections = Object.fromEntries(destinations.map(provider =>
-    [provider.platform, provider.account?.connection_id]
+  const connections = Object.fromEntries(destinations.map(({ provider, account }) =>
+    [provider.platform, account.connection_id]
   ));
   const privacy = Object.fromEntries(platforms.map(platform => [
     platform,
     document.querySelector(`[data-publish-privacy="${platform}"]`).value,
   ]));
   if (!window.confirm(
-    `Vas a subir "${selected.title}" a ${names.join(", ")}.\n\n` +
+    `Vas a publicar "${selected.title}" usando el perfil "${profile.name}" en:\n${names.join("\n")}.\n\n` +
     "Al continuar, el vídeo y el texto se enviarán a esas plataformas. ¿Confirmas la publicación?"
   )) return;
 
@@ -1061,6 +1317,7 @@ async function submitApprovedPublication(event) {
         project: selected.project,
         clip_file: selected.clip_file,
         clip_id: selected.clip_id,
+        profile_id: profile.id,
         platforms,
         title: document.getElementById("publishingTitle").value.trim(),
         caption: document.getElementById("publishingCaption").value.trim(),
@@ -1293,7 +1550,7 @@ poll(async () => {
 
 const publishingQuery = new URLSearchParams(window.location.search);
 if (publishingQuery.has("publishing_connected")) {
-  toast(`Cuenta conectada · ${publishingQuery.get("publishing_connected")}`);
+  toast(`Conexión completada · revisa y asigna las cuentas de ${publishingQuery.get("publishing_connected")}`);
   window.history.replaceState({}, "", window.location.pathname);
   loadPublishing();
 } else if (publishingQuery.has("publishing_error")) {

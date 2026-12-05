@@ -180,8 +180,8 @@ class WorkflowTests(unittest.TestCase):
     def test_publication_is_bound_to_connection_not_generic_youtube_account_id(self):
         with api.db() as conn:
             conn.execute("""INSERT INTO publishing_accounts
-                (platform,account_id,username,privacy_options,credentials,connected_at,connection_id)
-                VALUES ('youtube','generic','New account','[]',X'00','now','new')""")
+                (connection_id,platform,account_id,username,label,privacy_options,credentials,connected_at)
+                VALUES ('new','youtube','generic','New account','New account','[]',X'00','now')""")
         with self.assertRaisesRegex(publishing.PublishingError, "cuenta aprobada"):
             api.publication_context({"platform": "youtube", "connection_id": "old"})
 

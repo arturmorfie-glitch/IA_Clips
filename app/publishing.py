@@ -137,7 +137,7 @@ def authorization_url(provider, credentials, state, challenge):
             "response_type": "code",
             "scope": "https://www.googleapis.com/auth/youtube.upload",
             "access_type": "offline",
-            "prompt": "consent",
+            "prompt": "select_account consent",
             "state": state,
             "code_challenge": challenge,
             "code_challenge_method": "S256",
@@ -230,7 +230,7 @@ def _post_token(url, data, auth=None):
     return _response_json(response)
 
 
-def exchange_code(provider, credentials, code, verifier):
+def exchange_accounts(provider, credentials, code, verifier):
     redirect_uri = callback_url(provider)
     if provider == "youtube":
         tokens = _post_token(
@@ -248,7 +248,7 @@ def exchange_code(provider, credentials, code, verifier):
         tokens["username"] = "Cuenta de YouTube autorizada"
         tokens["privacy_options"] = ["private", "unlisted", "public"]
         tokens["expires_at"] = int(time.time()) + int(tokens.get("expires_in", 3600))
-        return tokens
+        return [tokens]
 
     if provider == "tiktok":
         tokens = _post_token(
@@ -278,7 +278,7 @@ def exchange_code(provider, credentials, code, verifier):
         data["privacy_options"] = creator.get("privacy_level_options", [])
         data["max_video_post_duration_sec"] = creator.get("max_video_post_duration_sec")
         data["expires_at"] = int(time.time()) + int(data.get("expires_in", 86400))
-        return data
+        return [data]
 
     if provider == "instagram":
         version = credentials.get("graph_api_version", GRAPH_API_VERSION)
@@ -324,25 +324,27 @@ def exchange_code(provider, credentials, code, verifier):
             raise PublishingError(
                 "No se encontró una cuenta profesional de Instagram vinculada a una Página de Facebook autorizada."
             )
-        if len(accounts) > 1:
-            raise PublishingError(
-                "Hay varias cuentas profesionales vinculadas a Páginas autorizadas. Deja solo la cuenta que deseas conectar y vuelve a autorizar."
-            )
-        page, account = accounts[0]
-        page_token = page.get("access_token")
-        account_id = account.get("id")
-        if not page_token or not account_id:
-            raise PublishingError(
-                "Meta no devolvió el token de la Página o el identificador de Instagram."
-            )
-        return {
-            "access_token": page_token,
-            "account_id": account_id,
-            "username": account.get("username") or page.get("name") or "Instagram",
-            "privacy_options": ["PUBLIC"],
-            "expires_at": 0,
-        }
+        connected_accounts = []
+        for page, account in accounts:
+            page_token = page.get("access_token")
+            account_id = account.get("id")
+            if not page_token or not account_id:
+                raise PublishingError(
+                    "Meta no devolvió el token de una Página o el identificador de Instagram."
+                )
+            connected_accounts.append({
+                "access_token": page_token,
+                "account_id": account_id,
+                "username": account.get("username") or page.get("name") or "Instagram",
+                "privacy_options": ["PUBLIC"],
+                "expires_at": 0,
+            })
+        return connected_accounts
     raise PublishingError("Plataforma no admitida.")
+
+
+def exchange_code(provider, credentials, code, verifier):
+    return exchange_accounts(provider, credentials, code, verifier)[0]
 
 
 def refresh_tokens(provider, credentials, token):
