@@ -4,7 +4,12 @@ const state = {
   publishingClips: [],
   publishingProviders: [],
   publishingSelectedKey: "",
+  jobs: [],
   jobsSignature: "",
+  recentPage: 1,
+  jobsPage: 1,
+  libraryItems: [],
+  libraryPage: 1,
   reviewJob: null,
   reviewVersion: 0,
   reviewBusy: false,
@@ -89,26 +94,42 @@ async function loadStatus() {
   }
 }
 
-async function loadJobs() {
-  const response = await fetch("/api/jobs");
-  if (!response.ok) return;
-  const jobs = await response.json();
-  const signature = JSON.stringify(jobs);
-  if (signature === state.jobsSignature) return;
-  state.jobsSignature = signature;
-  const recent = document.getElementById("recentJobs");
-  const list = document.getElementById("jobsList");
-  if (!jobs.length) {
-    recent.innerHTML = '<div class="empty-state"><span>◇</span><p>Los nuevos trabajos aparecerán aquí.</p></div>';
-    list.innerHTML = '<div class="empty-state large"><span>◷</span><p>No hay trabajos registrados.</p></div>';
+const ACTIVITY_PAGE_SIZE = 5;
+const JOBS_PAGE_SIZE = 10;
+const LIBRARY_PAGE_SIZE = 12;
+
+function normalizedSearch(value) {
+  return String(value || "").normalize("NFD").replace(/[\u0300-\u036f]/g, "").toLocaleLowerCase("es");
+}
+
+function renderPagination(container, total, page, pageSize, onPageChange) {
+  const pageCount = Math.ceil(total / pageSize);
+  if (pageCount <= 1) {
+    container.hidden = true;
+    container.replaceChildren();
     return;
   }
-  const rows = jobs.map(job => `
+  const first = (page - 1) * pageSize + 1;
+  const last = Math.min(page * pageSize, total);
+  container.hidden = false;
+  container.innerHTML = `
+    <span>Mostrando ${first}–${last} de ${total}</span>
+    <div class="pagination-actions">
+      <button class="pagination-button" type="button" data-page="${page - 1}" aria-label="Página anterior" ${page === 1 ? "disabled" : ""}>← Anterior</button>
+      <button class="pagination-button" type="button" data-page="${page + 1}" aria-label="Página siguiente" ${page === pageCount ? "disabled" : ""}>Siguiente →</button>
+    </div>`;
+  container.querySelectorAll("[data-page]").forEach(button => {
+    button.addEventListener("click", () => onPageChange(Number(button.dataset.page)));
+  });
+}
+
+function jobRow(job) {
+  return `
     <div class="job-row ${job.status === "running" ? "is-running" : ""}">
-      <span class="job-state ${job.status}">${job.status}</span>
+      <span class="job-state ${job.status}">${escapeHtml(job.status)}</span>
       <div class="job-main">
         <strong>${escapeHtml(job.filename)}</strong>
-        <small>${escapeHtml(job.progress)} · ${job.created_at}</small>
+        <small>${escapeHtml(job.progress)} · ${escapeHtml(job.created_at)}</small>
         ${job.result?.selection_note ? `<small class="selection-note">${escapeHtml(job.result.selection_note)}</small>` : ""}
         ${job.status === "running" ? '<div class="progress-track"><div class="progress-bar"></div></div>' : ""}
       </div>
@@ -118,13 +139,14 @@ async function loadJobs() {
         ${job.status === "error" ? `<button class="retry-button" data-retry="${job.id}">Reintentar</button>` : ""}
         ${job.status === "done" ? `<button class="retry-button" data-regenerate="true" data-retry="${job.id}">Regenerar</button>` : ""}
       </div>
-    </div>`).join("");
-  recent.innerHTML = rows;
-  list.innerHTML = rows;
-  document.querySelectorAll("[data-review]").forEach(button => {
+    </div>`;
+}
+
+function bindJobActions(container) {
+  container.querySelectorAll("[data-review]").forEach(button => {
     button.addEventListener("click", () => openReview(button.dataset.review));
   });
-  document.querySelectorAll("[data-retry]").forEach(button => button.addEventListener("click", async () => {
+  container.querySelectorAll("[data-retry]").forEach(button => button.addEventListener("click", async () => {
     const idleText = button.textContent;
     button.disabled = true;
     button.textContent = "Procesando...";
@@ -142,29 +164,135 @@ async function loadJobs() {
   }));
 }
 
-async function loadLibrary() {
-  const response = await fetch("/api/library");
-  const projects = (await response.json()).filter(project => project.clips.length);
-  const clips = projects.flatMap(project => project.clips.map(clip => ({ ...clip, project: project.project })));
-  document.getElementById("clipCounter").textContent = `${clips.length} clip${clips.length === 1 ? "" : "s"}`;
-  const grid = document.getElementById("libraryGrid");
-  if (!clips.length) {
-    grid.innerHTML = '<div class="empty-state large"><span>▦</span><p>Aún no hay clips exportados.</p></div>';
+function renderRecentJobs() {
+  const recent = document.getElementById("recentJobs");
+  if (!state.jobs.length) {
+    recent.innerHTML = '<div class="empty-state"><span>◇</span><p>Los nuevos trabajos aparecerán aquí.</p></div>';
+    renderPagination(document.getElementById("recentJobsPagination"), 0, 1, ACTIVITY_PAGE_SIZE, () => {});
     return;
   }
-  grid.innerHTML = projects.map(project => {
+  const pageCount = Math.ceil(state.jobs.length / ACTIVITY_PAGE_SIZE);
+  state.recentPage = Math.min(state.recentPage, pageCount);
+  const start = (state.recentPage - 1) * ACTIVITY_PAGE_SIZE;
+  recent.innerHTML = state.jobs.slice(start, start + ACTIVITY_PAGE_SIZE).map(jobRow).join("");
+  renderPagination(
+    document.getElementById("recentJobsPagination"),
+    state.jobs.length,
+    state.recentPage,
+    ACTIVITY_PAGE_SIZE,
+    page => {
+      state.recentPage = page;
+      renderRecentJobs();
+    },
+  );
+  bindJobActions(recent);
+}
+
+function renderJobs() {
+  const list = document.getElementById("jobsList");
+  const query = normalizedSearch(document.getElementById("jobSearch").value);
+  const matches = state.jobs.filter(job => normalizedSearch([
+    job.filename, job.status, job.progress, job.created_at, job.id, job.result?.selection_note,
+  ].join(" ")).includes(query));
+  document.getElementById("jobCounter").textContent = query
+    ? `${matches.length} de ${state.jobs.length} trabajos`
+    : `${state.jobs.length} trabajo${state.jobs.length === 1 ? "" : "s"}`;
+  if (!state.jobs.length) {
+    list.innerHTML = '<div class="empty-state large"><span>◷</span><p>No hay trabajos registrados.</p></div>';
+    renderPagination(document.getElementById("jobsPagination"), 0, 1, JOBS_PAGE_SIZE, () => {});
+    return;
+  }
+  if (!matches.length) {
+    list.innerHTML = '<div class="empty-state large"><span>⌕</span><p>No hay trabajos que coincidan con esa búsqueda.</p></div>';
+    renderPagination(document.getElementById("jobsPagination"), 0, 1, JOBS_PAGE_SIZE, () => {});
+    return;
+  }
+  const pageCount = Math.ceil(matches.length / JOBS_PAGE_SIZE);
+  state.jobsPage = Math.min(state.jobsPage, pageCount);
+  const start = (state.jobsPage - 1) * JOBS_PAGE_SIZE;
+  list.innerHTML = matches.slice(start, start + JOBS_PAGE_SIZE).map(jobRow).join("");
+  renderPagination(
+    document.getElementById("jobsPagination"),
+    matches.length,
+    state.jobsPage,
+    JOBS_PAGE_SIZE,
+    page => {
+      state.jobsPage = page;
+      renderJobs();
+    },
+  );
+  bindJobActions(list);
+}
+
+async function loadJobs() {
+  const response = await fetch("/api/jobs");
+  if (!response.ok) return;
+  const jobs = await response.json();
+  const signature = JSON.stringify(jobs);
+  if (signature === state.jobsSignature) return;
+  state.jobsSignature = signature;
+  state.jobs = jobs;
+  renderRecentJobs();
+  renderJobs();
+}
+
+function renderLibrary() {
+  const grid = document.getElementById("libraryGrid");
+  const query = normalizedSearch(document.getElementById("librarySearch").value);
+  const matches = state.libraryItems.filter(item => {
+    const clip = item.clip;
+    const project = item.project;
+    return normalizedSearch([
+      clip.title, clip.file, clip.context, clip.description,
+      project.source_filename, project.project,
+    ].join(" ")).includes(query);
+  });
+  const counter = document.getElementById("clipCounter");
+  counter.textContent = query
+    ? `${matches.length} de ${state.libraryItems.length} clips`
+    : `${state.libraryItems.length} clip${state.libraryItems.length === 1 ? "" : "s"}`;
+  if (!state.libraryItems.length) {
+    grid.innerHTML = '<div class="empty-state large"><span>▦</span><p>Aún no hay clips exportados.</p></div>';
+    renderPagination(document.getElementById("libraryPagination"), 0, 1, LIBRARY_PAGE_SIZE, () => {});
+    return;
+  }
+  if (!matches.length) {
+    grid.innerHTML = '<div class="empty-state large"><span>⌕</span><p>No encontramos clips con ese nombre o vídeo de origen.</p></div>';
+    renderPagination(document.getElementById("libraryPagination"), 0, 1, LIBRARY_PAGE_SIZE, () => {});
+    return;
+  }
+  const pageCount = Math.ceil(matches.length / LIBRARY_PAGE_SIZE);
+  state.libraryPage = Math.min(state.libraryPage, pageCount);
+  const start = (state.libraryPage - 1) * LIBRARY_PAGE_SIZE;
+  const pageItems = matches.slice(start, start + LIBRARY_PAGE_SIZE);
+  const matchCounts = new Map();
+  matches.forEach(item => {
+    const key = item.project.project;
+    matchCounts.set(key, (matchCounts.get(key) || 0) + 1);
+  });
+  const groups = new Map();
+  pageItems.forEach(item => {
+    const key = item.project.project;
+    if (!groups.has(key)) groups.set(key, { project: item.project, clips: [] });
+    groups.get(key).clips.push(item.clip);
+  });
+  grid.innerHTML = [...groups.entries()].map(([key, group]) => {
+    const { project, clips } = group;
     const stages = project.stage_seconds || {};
     const timing = Object.keys(stages).length
       ? ` · Transcripción ${formatDuration(stages.transcription)} · Análisis ${formatDuration(stages.analysis)} · Render ${formatDuration(stages.rendering)} · Metadatos ${formatDuration(stages.metadata)}`
       : "";
+    const clipCount = query
+      ? `${matchCounts.get(key)} coincidencia${matchCounts.get(key) === 1 ? "" : "s"} de ${project.clips.length}`
+      : `${project.clips.length}${project.requested_clips ? ` de ${project.requested_clips}` : ""} clips`;
     return `
       <section class="project-group">
         <div class="project-heading">
           <div><p class="eyebrow">VÍDEO DE ORIGEN</p><h3>${escapeHtml(project.source_filename || project.project)}</h3></div>
-          <small>${project.clips.length}${project.requested_clips ? ` de ${project.requested_clips}` : ""} clips · ${formatDuration(project.seconds)}${timing}</small>
+          <small>${clipCount} · ${formatDuration(project.seconds)}${timing}</small>
         </div>
         ${project.selection_note ? `<p class="selection-note">${escapeHtml(project.selection_note)}</p>` : ""}
-        <div class="project-clips">${project.clips.map(clip => `
+        <div class="project-clips">${clips.map(clip => `
           <article class="clip-card">
             ${clip.thumbnail_url ? `<img src="${clip.thumbnail_url}" alt="" loading="lazy" decoding="async">` : ""}
             <div class="clip-info">
@@ -181,6 +309,16 @@ async function loadLibrary() {
           </article>`).join("")}</div>
       </section>`;
   }).join("");
+  renderPagination(
+    document.getElementById("libraryPagination"),
+    matches.length,
+    state.libraryPage,
+    LIBRARY_PAGE_SIZE,
+    page => {
+      state.libraryPage = page;
+      renderLibrary();
+    },
+  );
   grid.querySelectorAll("[data-delete-file]").forEach(button => button.addEventListener("click", async () => {
     const title = button.dataset.deleteTitle;
     if (!window.confirm(`¿Eliminar "${title}" y sus archivos generados? El vídeo original y los demás clips se conservarán.`)) return;
@@ -202,6 +340,22 @@ async function loadLibrary() {
     }
   }));
 }
+
+async function loadLibrary() {
+  const response = await fetch("/api/library");
+  const projects = (await response.json()).filter(project => project.clips.length);
+  state.libraryItems = projects.flatMap(project => project.clips.map(clip => ({ project, clip })));
+  renderLibrary();
+}
+
+document.getElementById("librarySearch").addEventListener("input", () => {
+  state.libraryPage = 1;
+  renderLibrary();
+});
+document.getElementById("jobSearch").addEventListener("input", () => {
+  state.jobsPage = 1;
+  renderJobs();
+});
 
 function formatMetric(value) {
   return new Intl.NumberFormat("es-MX", { maximumFractionDigits: 1 }).format(value);

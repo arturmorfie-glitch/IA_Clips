@@ -6,7 +6,7 @@
   <meta name="theme-color" content="#080a10">
   <meta name="description" content="ViralClip Studio convierte tus vídeos en clips verticales listos para publicar.">
   <title>ViralClip Studio</title>
-  <link rel="stylesheet" href="/static/styles.css?v=cut-room-1">
+  <link rel="stylesheet" href="/static/styles.css?v=collections-1">
 </head>
 <body>
   <aside class="sidebar" aria-label="Navegación principal">
@@ -168,24 +168,40 @@
         <div id="recentJobs" class="recent-jobs">
           <div class="empty-state"><span>◇</span><p>Los nuevos trabajos aparecerán aquí.</p></div>
         </div>
+        <nav id="recentJobsPagination" class="list-pagination recent-pagination" aria-label="Paginación de actividad" aria-live="polite" hidden></nav>
       </div>
     </section>
 
     <section class="view" id="libraryView" aria-label="Biblioteca de clips">
       <div class="library-toolbar">
         <div><p class="eyebrow">TU ARCHIVO CREATIVO</p><h2>Todos los clips</h2><p class="section-description">Cada momento listo para volver a publicar.</p></div>
-        <span class="counter-pill" id="clipCounter">0 clips</span>
+        <div class="collection-toolbar-controls">
+          <label class="collection-search">
+            <span aria-hidden="true">⌕</span>
+            <input id="librarySearch" type="search" placeholder="Buscar clip o vídeo" aria-label="Buscar en la biblioteca" autocomplete="off">
+          </label>
+          <span class="counter-pill" id="clipCounter">0 clips</span>
+        </div>
       </div>
       <div id="libraryGrid" class="library-grid">
         <div class="empty-state large"><span>▦</span><p>Aún no hay clips exportados.</p></div>
       </div>
+      <nav id="libraryPagination" class="list-pagination" aria-label="Paginación de biblioteca" aria-live="polite" hidden></nav>
     </section>
 
     <section class="view" id="jobsView" aria-label="Historial de trabajos">
       <div class="library-toolbar">
         <div><p class="eyebrow">CENTRO DE PROCESAMIENTO</p><h2>Trabajos</h2><p class="section-description">Sigue el estado de cada vídeo en tu cola local.</p></div>
+        <div class="collection-toolbar-controls">
+          <label class="collection-search">
+            <span aria-hidden="true">⌕</span>
+            <input id="jobSearch" type="search" placeholder="Buscar vídeo o estado" aria-label="Buscar trabajos" autocomplete="off">
+          </label>
+          <span class="counter-pill" id="jobCounter">0 trabajos</span>
+        </div>
       </div>
       <div id="jobsList" class="jobs-list"></div>
+      <nav id="jobsPagination" class="list-pagination" aria-label="Paginación de trabajos" aria-live="polite" hidden></nav>
     </section>
 
     <section class="view" id="performanceView" aria-label="Aprendizaje del rendimiento">
@@ -377,6 +393,6 @@
   </main>
 
   <div class="toast" id="toast" role="status" aria-live="polite"></div>
-  <script src="/static/app.js?v=export-formats-1"></script>
+  <script src="/static/app.js?v=collections-1"></script>
 </body>
 </html>
