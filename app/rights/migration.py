@@ -163,6 +163,39 @@ def migrate(db_path: Path) -> list[str]:
             conn.execute("CREATE INDEX IF NOT EXISTS idx_rights_audit_created ON rights_audit_events(created_at)")
             conn.execute("INSERT INTO rights_schema_migrations(version, name, applied_at) VALUES (1, 'rights-manager-v1', ?)", (utc_now(),))
             applied.append("rights-manager-v1")
+        existing = {row["version"] for row in conn.execute("SELECT version FROM rights_schema_migrations")}
+        if 2 not in existing:
+            representative_columns = {
+                row["name"] for row in conn.execute("PRAGMA table_info(rights_representatives)").fetchall()
+            }
+            if "identity_status" not in representative_columns:
+                conn.execute("ALTER TABLE rights_representatives ADD COLUMN identity_status TEXT NOT NULL DEFAULT 'UNVERIFIED'")
+            if "authority_evidence_id" not in representative_columns:
+                conn.execute("ALTER TABLE rights_representatives ADD COLUMN authority_evidence_id TEXT")
+            conn.executescript("""
+            CREATE TABLE IF NOT EXISTS rights_representative_evidence (
+                representative_id TEXT NOT NULL,
+                evidence_id TEXT NOT NULL,
+                linked_at TEXT NOT NULL,
+                PRIMARY KEY(representative_id, evidence_id),
+                FOREIGN KEY(representative_id) REFERENCES rights_representatives(id) ON DELETE CASCADE,
+                FOREIGN KEY(evidence_id) REFERENCES rights_evidence(id) ON DELETE CASCADE
+            );
+            CREATE TABLE IF NOT EXISTS rights_grant_drafts (
+                id TEXT PRIMARY KEY,
+                grant_id TEXT,
+                payload TEXT NOT NULL,
+                created_at TEXT NOT NULL,
+                updated_at TEXT NOT NULL
+            );
+            CREATE INDEX IF NOT EXISTS idx_rights_drafts_grant
+                ON rights_grant_drafts(grant_id);
+            """)
+            conn.execute(
+                "INSERT INTO rights_schema_migrations(version, name, applied_at) VALUES (2, 'rights-representative-drafts-v2', ?)",
+                (utc_now(),),
+            )
+            applied.append("rights-representative-drafts-v2")
         conn.commit()
     finally:
         conn.close()

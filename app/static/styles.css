@@ -698,6 +698,38 @@ h2 { font-size: 19px; font-weight: 700; letter-spacing: -.45px; }
 .rights-actions { display: flex; gap: 8px; margin-top: 8px; }
 .rights-actions button { border: 1px solid var(--line-strong); background: transparent; color: var(--text); border-radius: 8px; padding: 6px 10px; }
 .rights-panel { margin-bottom: 16px; }
+.rights-progress { height: 6px; border-radius: 999px; background: var(--surface-soft); overflow: hidden; }
+.rights-progress span { display: block; height: 100%; background: var(--accent); transition: width .18s ease; }
+.rights-step-label { color: var(--accent); font-size: 12px; margin: 12px 0 8px; }
+.rights-wizard-actions { display: flex; justify-content: space-between; gap: 8px; margin-top: 14px; }
+.rights-wizard-error { min-height: 18px; color: var(--danger); }
+.rights-summary { display: grid; gap: 7px; padding: 12px; border: 1px solid var(--line); border-radius: 10px; margin-bottom: 12px; }
+.rights-summary small { color: var(--muted); }
+.rights-evidence-panel { margin-top: 16px; border-top: 1px solid var(--line); padding-top: 16px; }
+.rights-evidence-heading { display: flex; justify-content: space-between; align-items: center; }
+.rights-evidence-drop { display: grid; justify-items: center; gap: 7px; padding: 22px; margin: 12px 0; border: 1px dashed var(--line-strong); border-radius: 12px; text-align: center; }
+.rights-evidence-drop.dragging { border-color: var(--accent); background: rgba(215,255,112,.05); }
+.rights-evidence-drop span { color: var(--muted); }
+.rights-evidence-list { display: grid; gap: 8px; margin-top: 12px; }
+.rights-evidence-row { display: grid; gap: 6px; border: 1px solid var(--line); border-radius: 10px; padding: 12px; }
+.rights-evidence-row div:first-child { display: grid; gap: 4px; }
+.rights-evidence-row code { overflow-wrap: anywhere; color: var(--cyan); }
+.rights-evidence-actions { display: flex; gap: 7px; flex-wrap: wrap; }
+.rights-evidence-actions button { border: 1px solid var(--line-strong); background: transparent; color: var(--text); border-radius: 8px; padding: 5px 9px; }
+.rights-evidence-status.verified { color: var(--green); }
+.rights-evidence-status.rejected { color: var(--danger); }
+.rights-evidence-status.pending { color: var(--muted); }
+.agency-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 16px;
+  margin: 16px 0;
+}
+.agency-search { width: 100%; margin-bottom: 12px; }
+.agency-panel { margin-bottom: 16px; }
+@media (max-width: 900px) {
+  .agency-grid { grid-template-columns: 1fr; }
+}
 @media (max-width: 900px) {
   .rights-grid { grid-template-columns: 1fr; }
 }

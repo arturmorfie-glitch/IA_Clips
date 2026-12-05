@@ -14,7 +14,8 @@ from pydantic import ValidationError
 
 from .models import (
     AssetCreate, CreatorCreate, EvaluateRequest, GrantCreate,
-    GrantTransition, HolderCreate, RepresentativeCreate,
+    GrantDraft, GrantRenew, GrantTransition, HolderCreate,
+    RepresentativeCreate, RepresentativeVerification, EvidenceReview,
 )
 from .policy import RightsPolicyService
 
@@ -22,6 +23,7 @@ from .policy import RightsPolicyService
 router = APIRouter(prefix="/api/rights", tags=["rights"])
 _active_db_path: Path | None = None
 _active_policy: RightsPolicyService | None = None
+_active_evidence_dir: Path | None = None
 
 
 class ClosingConnection(sqlite3.Connection):
@@ -44,12 +46,19 @@ def configure_rights_db(db_path: Path):
         _active_policy.db_path = db_path
 
 
+def configure_rights_evidence_dir(evidence_dir: Path):
+    global _active_evidence_dir
+    evidence_dir.mkdir(parents=True, exist_ok=True)
+    _active_evidence_dir = evidence_dir
+
+
 def utc_now() -> str:
     return datetime.now(timezone.utc).isoformat(timespec="seconds")
 
 
 def make_router(db_path: Path, evidence_dir: Path):
     configure_rights_db(db_path)
+    configure_rights_evidence_dir(evidence_dir)
     evidence_dir.mkdir(parents=True, exist_ok=True)
     global _active_policy
     policy = RightsPolicyService(db_path)
@@ -145,19 +154,40 @@ def make_router(db_path: Path, evidence_dir: Path):
         with conn() as database:
             if not database.execute("SELECT 1 FROM rights_creators WHERE id=?", (body.creator_id,)).fetchone():
                 raise HTTPException(404, "Creador no encontrado.")
+            if body.authority_status == "VERIFIED":
+                if body.identity_status != "IDENTITY_CHECKED":
+                    raise HTTPException(
+                        409,
+                        "No se puede registrar una representación autorizada sin identidad comprobada.",
+                    )
+                if not body.authority_evidence_id:
+                    raise HTTPException(
+                        409,
+                        "Una representación autorizada requiere evidencia de facultades.",
+                    )
+                evidence = database.execute(
+                    "SELECT verification_status FROM rights_evidence WHERE id=?",
+                    (body.authority_evidence_id,),
+                ).fetchone()
+                if not evidence or evidence["verification_status"] != "VERIFIED":
+                    raise HTTPException(
+                        409,
+                        "La evidencia de facultades debe estar aceptada.",
+                    )
             item_id = uuid.uuid4().hex
             timestamp = utc_now()
             database.execute(
                 """INSERT INTO rights_representatives
                    (id,creator_id,name,organization,role,email,phone,social_profiles,
                     authority_status,authority_scope,authority_start,authority_end,
-                    verification_notes,created_at,updated_at)
-                   VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+                    verification_notes,identity_status,authority_evidence_id,created_at,updated_at)
+                   VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
                 (item_id, body.creator_id, body.name, body.organization, body.role, body.email,
                  body.phone, "{}", body.authority_status, body.authority_scope,
                  body.authority_start.isoformat() if body.authority_start else None,
                  body.authority_end.isoformat() if body.authority_end else None,
-                 body.verification_notes, timestamp, timestamp),
+                 body.verification_notes, body.identity_status,
+                 body.authority_evidence_id, timestamp, timestamp),
             )
             audit(database, "REPRESENTATIVE_CREATED", "representative", item_id)
         return {"id": item_id}
@@ -167,6 +197,52 @@ def make_router(db_path: Path, evidence_dir: Path):
         with conn() as database:
             rows = database.execute("SELECT * FROM rights_representatives ORDER BY created_at DESC").fetchall()
         return [dict(row) for row in rows]
+
+    @router.post("/representatives/{item_id}/verify")
+    def verify_representative(item_id: str, body: RepresentativeVerification):
+        with conn() as database:
+            representative = database.execute(
+                "SELECT * FROM rights_representatives WHERE id=?", (item_id,)
+            ).fetchone()
+            if not representative:
+                raise HTTPException(404, "Representante no encontrado.")
+            evidence = database.execute(
+                "SELECT * FROM rights_evidence WHERE id=?",
+                (body.evidence_id,),
+            ).fetchone()
+            if not evidence:
+                raise HTTPException(404, "Evidencia de representación no encontrada.")
+            if evidence["verification_status"] != "VERIFIED":
+                raise HTTPException(
+                    409,
+                    "La evidencia debe estar aceptada antes de verificar facultades.",
+                )
+            if body.authority_status == "VERIFIED" and body.identity_status != "IDENTITY_CHECKED":
+                raise HTTPException(
+                    409,
+                    "Una representación autorizada requiere identidad comprobada.",
+                )
+            database.execute(
+                """UPDATE rights_representatives
+                   SET identity_status=?,authority_status=?,authority_scope=?,
+                       authority_evidence_id=?,verification_notes=?,updated_at=?
+                   WHERE id=?""",
+                (body.identity_status, body.authority_status, body.authority_scope,
+                 body.evidence_id, body.verification_notes, utc_now(), item_id),
+            )
+            database.execute(
+                """INSERT OR IGNORE INTO rights_representative_evidence
+                   (representative_id,evidence_id,linked_at) VALUES (?,?,?)""",
+                (item_id, body.evidence_id, utc_now()),
+            )
+            audit(database, "REPRESENTATIVE_VERIFIED", "representative", item_id,
+                  body.reviewed_by, {
+                      "identity_status": body.identity_status,
+                      "authority_status": body.authority_status,
+                      "authority_scope": body.authority_scope,
+                      "evidence_id": body.evidence_id,
+                  })
+        return {"id": item_id, "status": body.authority_status}
 
     @router.post("/holders", status_code=201)
     def create_holder(body: HolderCreate):
@@ -308,6 +384,159 @@ def make_router(db_path: Path, evidence_dir: Path):
                 "evidence": [dict(r) for r in evidence],
                 "history": [dict(r) for r in history]}
 
+    @router.put("/grants/{item_id}/renew")
+    def renew_grant(item_id: str, body: GrantRenew):
+        with conn() as database:
+            source = database.execute(
+                "SELECT * FROM rights_grants WHERE id=?", (item_id,)
+            ).fetchone()
+            if not source:
+                raise HTTPException(404, "Autorización no encontrada.")
+            if source["approval_status"] not in {"ACTIVE", "SUSPENDED", "EXPIRED", "REVOKED"}:
+                raise HTTPException(
+                    409,
+                    "Solo se puede renovar una autorización emitida o vencida.",
+                )
+            maximum = database.execute(
+                """WITH RECURSIVE lineage(id) AS (
+                       SELECT ?
+                       UNION ALL
+                       SELECT g.id FROM rights_grants g
+                       JOIN lineage l ON g.parent_grant_id=l.id
+                   )
+                   SELECT COALESCE(MAX(g.version),1)
+                   FROM rights_grants g JOIN lineage l ON l.id=g.id""",
+                (item_id,),
+            ).fetchone()[0]
+            new_id = uuid.uuid4().hex
+            timestamp = utc_now()
+            values = {
+                "title": body.title if body.title is not None else source["title"],
+                "validity_start": body.validity_start if body.validity_start is not None
+                    else datetime.fromisoformat(source["validity_start"].replace("Z", "+00:00")),
+                "validity_end": body.validity_end if body.validity_end is not None
+                    else (datetime.fromisoformat(source["validity_end"].replace("Z", "+00:00"))
+                          if source["validity_end"] else None),
+                "territory_scope": body.territory_scope if body.territory_scope is not None
+                    else json.loads(source["territory_scope"]),
+                "language_scope": body.language_scope if body.language_scope is not None
+                    else json.loads(source["language_scope"]),
+                "commercial_use_allowed": body.commercial_use_allowed if body.commercial_use_allowed is not None
+                    else bool(source["commercial_use_allowed"]),
+                "monetization_allowed": body.monetization_allowed if body.monetization_allowed is not None
+                    else bool(source["monetization_allowed"]),
+                "attribution_required": body.attribution_required if body.attribution_required is not None
+                    else bool(source["attribution_required"]),
+                "sublicensing_allowed": body.sublicensing_allowed if body.sublicensing_allowed is not None
+                    else bool(source["sublicensing_allowed"]),
+                "agency_service_allowed": body.agency_service_allowed if body.agency_service_allowed is not None
+                    else bool(source["agency_service_allowed"]),
+                "client_delivery_allowed": body.client_delivery_allowed if body.client_delivery_allowed is not None
+                    else bool(source["client_delivery_allowed"]),
+                "publication_on_creator_accounts_allowed":
+                    body.publication_on_creator_accounts_allowed
+                    if body.publication_on_creator_accounts_allowed is not None
+                    else bool(source["publication_on_creator_accounts_allowed"]),
+                "publication_on_agency_accounts_allowed":
+                    body.publication_on_agency_accounts_allowed
+                    if body.publication_on_agency_accounts_allowed is not None
+                    else bool(source["publication_on_agency_accounts_allowed"]),
+                "paid_promotion_allowed": body.paid_promotion_allowed if body.paid_promotion_allowed is not None
+                    else bool(source["paid_promotion_allowed"]),
+                "revenue_terms": body.revenue_terms if body.revenue_terms is not None
+                    else source["revenue_terms"],
+                "limitations": body.limitations if body.limitations is not None
+                    else source["limitations"],
+            }
+            database.execute(
+                """INSERT INTO rights_grants
+                   (id,creator_id,rights_holder_id,representative_id,version,parent_grant_id,
+                    title,authorization_type,grantor_identity,authority_verified,
+                    approval_status,validity_start,validity_end,territory_scope,language_scope,
+                    commercial_use_allowed,monetization_allowed,attribution_required,
+                    sublicensing_allowed,agency_service_allowed,client_delivery_allowed,
+                    publication_on_creator_accounts_allowed,publication_on_agency_accounts_allowed,
+                    paid_promotion_allowed,revenue_terms,limitations,created_at,updated_at)
+                   VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+                (new_id, source["creator_id"], source["rights_holder_id"],
+                 source["representative_id"], (maximum or 1) + 1, item_id,
+                 values["title"], source["authorization_type"], source["grantor_identity"],
+                 source["authority_verified"], "DRAFT",
+                 values["validity_start"].astimezone(timezone.utc).isoformat(timespec="seconds"),
+                 values["validity_end"].astimezone(timezone.utc).isoformat(timespec="seconds")
+                    if values["validity_end"] else None,
+                 json.dumps(values["territory_scope"]), json.dumps(values["language_scope"]),
+                 int(values["commercial_use_allowed"]), int(values["monetization_allowed"]),
+                 int(values["attribution_required"]), int(values["sublicensing_allowed"]),
+                 int(values["agency_service_allowed"]), int(values["client_delivery_allowed"]),
+                 int(values["publication_on_creator_accounts_allowed"]),
+                 int(values["publication_on_agency_accounts_allowed"]),
+                 int(values["paid_promotion_allowed"]), values["revenue_terms"],
+                 values["limitations"], timestamp, timestamp),
+            )
+            platforms = body.platforms
+            if platforms is None:
+                platforms = [row["platform"] for row in database.execute(
+                    "SELECT platform FROM rights_grant_platforms WHERE grant_id=?", (item_id,)
+                )]
+            actions = body.actions
+            if actions is None:
+                actions = [row["action"] for row in database.execute(
+                    "SELECT action FROM rights_grant_actions WHERE grant_id=?", (item_id,)
+                )]
+            asset_ids = body.asset_ids
+            if asset_ids is None:
+                asset_ids = [row["asset_id"] for row in database.execute(
+                    "SELECT asset_id FROM rights_grant_assets WHERE grant_id=?", (item_id,)
+                )]
+            database.executemany(
+                "INSERT INTO rights_grant_platforms(grant_id,platform) VALUES (?,?)",
+                [(new_id, platform) for platform in platforms],
+            )
+            database.executemany(
+                "INSERT INTO rights_grant_actions(grant_id,action) VALUES (?,?)",
+                [(new_id, action) for action in actions],
+            )
+            database.executemany(
+                "INSERT INTO rights_grant_assets(grant_id,asset_id) VALUES (?,?)",
+                [(new_id, asset_id) for asset_id in asset_ids],
+            )
+            audit(database, "GRANT_RENEWED", "grant", new_id,
+                  "Operador local", {"parent_grant_id": item_id, "version": (maximum or 1) + 1})
+        return {"id": new_id, "status": "DRAFT", "version": (maximum or 1) + 1}
+
+    @router.put("/drafts/{draft_id}")
+    def save_draft(draft_id: str, body: GrantDraft):
+        timestamp = utc_now()
+        with conn() as database:
+            existing = database.execute(
+                "SELECT id FROM rights_grant_drafts WHERE id=?", (draft_id,)
+            ).fetchone()
+            if existing:
+                database.execute(
+                    "UPDATE rights_grant_drafts SET payload=?,updated_at=? WHERE id=?",
+                    (json.dumps(body.payload, ensure_ascii=False), timestamp, draft_id),
+                )
+            else:
+                database.execute(
+                    """INSERT INTO rights_grant_drafts(id,payload,created_at,updated_at)
+                       VALUES (?,?,?,?)""",
+                    (draft_id, json.dumps(body.payload, ensure_ascii=False),
+                     timestamp, timestamp),
+                )
+        return {"id": draft_id, "saved_at": timestamp}
+
+    @router.get("/drafts/{draft_id}")
+    def load_draft(draft_id: str):
+        with conn() as database:
+            row = database.execute(
+                "SELECT * FROM rights_grant_drafts WHERE id=?", (draft_id,)
+            ).fetchone()
+        if not row:
+            raise HTTPException(404, "Borrador no encontrado.")
+        return {"id": row["id"], "payload": json.loads(row["payload"]),
+                "created_at": row["created_at"], "updated_at": row["updated_at"]}
+
     def transition(item_id: str, target: str, body: GrantTransition):
         allowed = {
             "PENDING_REVIEW": {"DRAFT"},
@@ -338,15 +567,21 @@ def make_router(db_path: Path, evidence_dir: Path):
                     ).fetchone()
                     if not rep or rep["authority_status"] != "VERIFIED":
                         raise HTTPException(409, "Las facultades del representante deben estar verificadas.")
-                database.execute(
-                    "UPDATE rights_grants SET approval_status=?,approved_by=?,approved_at=?,updated_at=? WHERE id=?",
-                    (target, body.approved_by, utc_now(), utc_now(), item_id),
+                changed = database.execute(
+                    """UPDATE rights_grants
+                       SET approval_status=?,approved_by=?,approved_at=?,updated_at=?
+                       WHERE id=? AND approval_status=?""",
+                    (target, body.approved_by, utc_now(), utc_now(), item_id,
+                     row["approval_status"]),
                 )
             else:
-                database.execute(
-                    "UPDATE rights_grants SET approval_status=?,updated_at=? WHERE id=?",
-                    (target, utc_now(), item_id),
+                changed = database.execute(
+                    """UPDATE rights_grants SET approval_status=?,updated_at=?
+                       WHERE id=? AND approval_status=?""",
+                    (target, utc_now(), item_id, row["approval_status"]),
                 )
+            if changed.rowcount != 1:
+                raise HTTPException(409, "El estado cambió durante la operación.")
             audit(database, "GRANT_" + target, "grant", item_id, body.approved_by, {"notes": body.notes})
         return {"id": item_id, "status": target}
 
@@ -384,7 +619,11 @@ def make_router(db_path: Path, evidence_dir: Path):
         suffix = Path(file.filename or "").suffix.lower()
         if suffix not in allowed:
             raise HTTPException(400, "Formato de evidencia no admitido.")
-        content = await file.read(25 * 1024 * 1024)
+        if file.content_type not in {allowed[suffix], "application/octet-stream"}:
+            raise HTTPException(400, "El tipo MIME declarado no corresponde al formato.")
+        content = await file.read(25 * 1024 * 1024 + 1)
+        if len(content) > 25 * 1024 * 1024:
+            raise HTTPException(413, "La evidencia excede el límite de 25 MB.")
         if not content:
             raise HTTPException(400, "El archivo está vacío.")
         digest = hashlib.sha256(content).hexdigest()
@@ -394,11 +633,16 @@ def make_router(db_path: Path, evidence_dir: Path):
             raise HTTPException(400, "La firma JPG no corresponde.")
         if suffix == ".png" and not content.startswith(b"\x89PNG\r\n\x1a\n"):
             raise HTTPException(400, "La firma PNG no corresponde.")
+        if suffix == ".webp" and not (
+            content.startswith(b"RIFF") and len(content) >= 12 and content[8:12] == b"WEBP"
+        ):
+            raise HTTPException(400, "La firma WEBP no corresponde.")
         if verification_status not in {"PENDING", "VERIFIED", "REJECTED"}:
             raise HTTPException(400, "Estado de verificación inválido.")
         evidence_id = uuid.uuid4().hex
         stored_name = evidence_id + suffix
-        (evidence_dir / stored_name).write_bytes(content)
+        active_evidence_dir = _active_evidence_dir or evidence_dir
+        (active_evidence_dir / stored_name).write_bytes(content)
         timestamp = utc_now()
         with conn() as database:
             database.execute(
@@ -408,7 +652,7 @@ def make_router(db_path: Path, evidence_dir: Path):
                     verification_status,verification_notes,created_at)
                    VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
                 (evidence_id, item_id, evidence_type, Path(file.filename or "evidence").name,
-                 stored_name, str(evidence_dir / stored_name), digest,
+                 stored_name, str(active_evidence_dir / stored_name), digest,
                  allowed[suffix], len(content), None, None, timestamp, submitted_by,
                  verification_status, verification_notes, timestamp),
             )
@@ -426,14 +670,41 @@ def make_router(db_path: Path, evidence_dir: Path):
             ).fetchall()
         return [dict(row) for row in rows]
 
+    @router.post("/evidence/{evidence_id}/review")
+    def review_evidence(evidence_id: str, body: EvidenceReview):
+        with conn() as database:
+            row = database.execute(
+                "SELECT * FROM rights_evidence WHERE id=?", (evidence_id,)
+            ).fetchone()
+            if not row:
+                raise HTTPException(404, "Evidencia no encontrada.")
+            if row["verification_status"] == "VERIFIED" and body.verification_status == "REJECTED":
+                raise HTTPException(
+                    409,
+                    "No se puede borrar ni rechazar silenciosamente una evidencia ya aceptada.",
+                )
+            database.execute(
+                """UPDATE rights_evidence
+                   SET verification_status=?,verification_notes=?
+                   WHERE id=?""",
+                (body.verification_status, body.verification_notes, evidence_id),
+            )
+            audit(database, "EVIDENCE_REVIEWED", "evidence", evidence_id,
+                  body.reviewed_by, {
+                      "status": body.verification_status,
+                      "notes": body.verification_notes,
+                  })
+        return {"id": evidence_id, "status": body.verification_status}
+
     @router.get("/evidence/{evidence_id}")
     def download_evidence(evidence_id: str):
         with conn() as database:
             row = database.execute("SELECT * FROM rights_evidence WHERE id=?", (evidence_id,)).fetchone()
         if not row:
             raise HTTPException(404, "Evidencia no encontrada.")
-        path = evidence_dir / row["stored_filename"]
-        if not path.is_file() or path.resolve().parent != evidence_dir.resolve():
+        active_evidence_dir = _active_evidence_dir or evidence_dir
+        path = active_evidence_dir / row["stored_filename"]
+        if not path.is_file() or path.resolve().parent != active_evidence_dir.resolve():
             raise HTTPException(404, "Archivo de evidencia no disponible.")
         audit_actor = "Operador local"
         with conn() as database:

@@ -20,6 +20,7 @@ class RightsManagerTests(unittest.TestCase):
         patcher = patch.object(api, "DB", self.db)
         patcher.start()
         self.addCleanup(patcher.stop)
+        api.configure_rights_evidence_dir(self.root / "evidence")
         api.init_db()
         api.init_db()
         self.client = TestClient(
@@ -106,7 +107,7 @@ class RightsManagerTests(unittest.TestCase):
             ).fetchone()[0]
         self.assertIn("rights_creators", tables)
         self.assertIn("rights_grants", tables)
-        self.assertEqual(versions, 1)
+        self.assertEqual(versions, 2)
 
     def test_platform_and_monetization_are_enforced(self):
         _, _, asset_id, grant_id = self.create_active_grant(
@@ -175,6 +176,86 @@ class RightsManagerTests(unittest.TestCase):
         )
         self.assertEqual(decision["result"], "DENIED")
         self.assertEqual(decision["reason_code"], "GRANT_NOT_FOUND")
+
+    def test_evidence_upload_rejects_fake_pdf_and_accepts_real_signature(self):
+        _, _, _, grant_id = self.create_active_grant()
+        fake = self.client.post(
+            f"/api/rights/grants/{grant_id}/evidence",
+            data={"evidence_type": "Contrato firmado", "submitted_by": "Operador"},
+            files={"file": ("documento.pdf", b"not-a-pdf", "application/pdf")},
+        )
+        self.assertEqual(fake.status_code, 400)
+        valid = self.client.post(
+            f"/api/rights/grants/{grant_id}/evidence",
+            data={"evidence_type": "Contrato firmado", "submitted_by": "Operador"},
+            files={"file": ("documento.pdf", b"%PDF-1.7\n%test", "application/pdf")},
+        )
+        self.assertEqual(valid.status_code, 200)
+        evidence_id = valid.json()["id"]
+        reviewed = self.client.post(
+            f"/api/rights/evidence/{evidence_id}/review",
+            json={
+                "verification_status": "VERIFIED",
+                "verification_notes": "Firma revisada",
+                "reviewed_by": "Operador prueba",
+            },
+        )
+        self.assertEqual(reviewed.status_code, 200)
+
+    def test_renewal_creates_new_immutable_version(self):
+        _, _, asset_id, grant_id = self.create_active_grant(platforms=["tiktok"])
+        renewed = self.client.put(
+            f"/api/rights/grants/{grant_id}/renew",
+            json={"title": "Renovación TikTok", "validity_end": None},
+        )
+        self.assertEqual(renewed.status_code, 200)
+        old_detail = self.client.get(f"/api/rights/grants/{grant_id}")
+        new_detail = self.client.get(f"/api/rights/grants/{renewed.json()['id']}")
+        self.assertEqual(old_detail.json()["grant"]["title"], "Licencia prueba")
+        self.assertEqual(new_detail.json()["grant"]["title"], "Renovación TikTok")
+        self.assertEqual(new_detail.json()["grant"]["parent_grant_id"], grant_id)
+        self.assertEqual(new_detail.json()["grant"]["version"], 2)
+        self.assertEqual(new_detail.json()["grant"]["approval_status"], "DRAFT")
+
+    def test_representative_requires_identity_and_verified_evidence(self):
+        creator_id, _, _ = self.add_creator_holder_asset()
+        rejected = self.client.post("/api/rights/representatives", json={
+            "creator_id": creator_id,
+            "name": "Manager sin facultades",
+            "authority_status": "VERIFIED",
+            "identity_status": "UNVERIFIED",
+            "authority_scope": "Todas las plataformas",
+        })
+        self.assertEqual(rejected.status_code, 409)
+
+    def test_reviewed_evidence_cannot_be_silently_rejected(self):
+        _, _, _, grant_id = self.create_active_grant()
+        upload = self.client.post(
+            f"/api/rights/grants/{grant_id}/evidence",
+            data={"evidence_type": "Licencia firmada", "submitted_by": "Operador"},
+            files={"file": ("licencia.pdf", b"%PDF-1.7\n", "application/pdf")},
+        )
+        evidence_id = upload.json()["id"]
+        accepted = self.client.post(
+            f"/api/rights/evidence/{evidence_id}/review",
+            json={"verification_status": "VERIFIED", "reviewed_by": "Operador"},
+        )
+        self.assertEqual(accepted.status_code, 200)
+        rejected = self.client.post(
+            f"/api/rights/evidence/{evidence_id}/review",
+            json={"verification_status": "REJECTED", "reviewed_by": "Operador"},
+        )
+        self.assertEqual(rejected.status_code, 409)
+
+    def test_grant_draft_is_saved_and_restored(self):
+        saved = self.client.put(
+            "/api/rights/drafts/draft-test",
+            json={"payload": {"title": "Borrador recuperable", "platforms": ["tiktok"]}},
+        )
+        self.assertEqual(saved.status_code, 200)
+        restored = self.client.get("/api/rights/drafts/draft-test")
+        self.assertEqual(restored.status_code, 200)
+        self.assertEqual(restored.json()["payload"]["title"], "Borrador recuperable")
 
 
 if __name__ == "__main__":

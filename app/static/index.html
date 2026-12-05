@@ -6,7 +6,7 @@
   <meta name="theme-color" content="#080a10">
   <meta name="description" content="ViralClip Studio convierte tus vídeos en clips verticales listos para publicar.">
   <title>ViralClip Studio</title>
-  <link rel="stylesheet" href="/static/styles.css?v=rights-manager-1">
+  <link rel="stylesheet" href="/static/styles.css?v=agency-v3">
 </head>
 <body>
   <aside class="sidebar" aria-label="Navegación principal">
@@ -30,6 +30,9 @@
       </button>
       <button class="nav-item" data-view="rights" type="button" aria-label="Rights Manager">
         <span class="nav-icon" aria-hidden="true">§</span><span class="nav-label">Rights Manager</span>
+      </button>
+      <button class="nav-item" data-view="agency" type="button" aria-label="ViralClip Agency">
+        <span class="nav-icon" aria-hidden="true">A</span><span class="nav-label">Agency</span>
       </button>
     </nav>
     <div class="sidebar-bottom">
@@ -246,52 +249,345 @@
             </label>
             <button class="secondary-button" type="submit">Crear titular</button>
           </form>
+          <form id="rightsRepresentativeForm" class="rights-form rights-holder-form">
+            <label class="performance-field">Creador del representante
+              <select id="rightsRepresentativeCreator" required></select>
+            </label>
+            <label class="performance-field">Nombre del representante
+              <input id="rightsRepresentativeName" maxlength="200" required>
+            </label>
+            <label class="performance-field">Organización
+              <input id="rightsRepresentativeOrganization" maxlength="200">
+            </label>
+            <label class="performance-field">Alcance solicitado
+              <input id="rightsRepresentativeScope" maxlength="2000" placeholder="Ej. Firmar licencias para TikTok y YouTube">
+            </label>
+            <label class="performance-field">ID de evidencia aceptada
+              <input id="rightsRepresentativeEvidence" maxlength="64" placeholder="UUID de evidencia">
+            </label>
+            <label class="rights-check"><input id="rightsRepresentativeIdentity" type="checkbox"> Identidad comprobada</label>
+            <label class="rights-check"><input id="rightsRepresentativeVerified" type="checkbox"> Facultades verificadas</label>
+            <button class="secondary-button" type="submit">Registrar representante</button>
+          </form>
           <div id="rightsCreators" class="rights-list"></div>
         </section>
         <section class="performance-panel">
           <p class="eyebrow">AUTORIZACIONES</p>
           <h3>Crear autorización</h3>
-          <form id="rightsGrantForm" class="rights-form">
-            <label class="performance-field">Creador
-              <select id="rightsGrantCreator" required></select>
-            </label>
-            <label class="performance-field">Titular
-              <select id="rightsGrantHolder" required></select>
-            </label>
-            <label class="performance-field">Título
-              <input id="rightsGrantTitle" required maxlength="300">
-            </label>
-            <label class="performance-field">Inicio UTC
-              <input id="rightsGrantStart" type="datetime-local" required>
-            </label>
-            <label class="performance-field">Fin UTC
-              <input id="rightsGrantEnd" type="datetime-local">
-            </label>
-            <label class="rights-check"><input id="rightsCommercial" type="checkbox"> Uso comercial</label>
-            <label class="rights-check"><input id="rightsMonetization" type="checkbox"> Monetización</label>
-            <label class="rights-check"><input id="rightsAgency" type="checkbox"> Servicio de agencia</label>
-            <label class="rights-check"><input id="rightsAgencyChannel" type="checkbox"> Cuentas de agencia</label>
-            <fieldset class="rights-fieldset">
-              <legend>Plataformas</legend>
-              <label><input type="checkbox" name="rightsPlatform" value="tiktok"> TikTok</label>
-              <label><input type="checkbox" name="rightsPlatform" value="youtube"> YouTube</label>
-              <label><input type="checkbox" name="rightsPlatform" value="instagram"> Instagram</label>
-            </fieldset>
-            <fieldset class="rights-fieldset">
-              <legend>Acciones</legend>
-              <label><input type="checkbox" name="rightsAction" value="edit" checked> Editar</label>
-              <label><input type="checkbox" name="rightsAction" value="publish" checked> Publicar</label>
-              <label><input type="checkbox" name="rightsAction" value="monetize"> Monetizar</label>
-              <label><input type="checkbox" name="rightsAction" value="deliver"> Entregar</label>
-            </fieldset>
-            <button class="secondary-button" type="submit">Guardar borrador</button>
-          </form>
+          <div class="rights-wizard" id="rightsWizard">
+            <div class="rights-progress"><span id="rightsWizardProgress"></span></div>
+            <p class="rights-step-label" id="rightsWizardStepLabel"></p>
+            <form id="rightsGrantForm" class="rights-form">
+              <div class="rights-wizard-step" data-step="0">
+                <label class="performance-field">Creador
+                  <select id="rightsGrantCreator" required></select>
+                </label>
+              </div>
+              <div class="rights-wizard-step" data-step="1" hidden>
+                <label class="performance-field">Titular
+                  <select id="rightsGrantHolder" required></select>
+                </label>
+                <label class="performance-field">Título de la autorización
+                  <input id="rightsGrantTitle" maxlength="300" required>
+                </label>
+              </div>
+              <div class="rights-wizard-step" data-step="2" hidden>
+                <label class="performance-field">Representante
+                  <select id="rightsGrantRepresentative"></select>
+                </label>
+                <small class="field-hint">Solo podrá seleccionar un representante con identidad y facultades verificadas.</small>
+              </div>
+              <div class="rights-wizard-step" data-step="3" hidden>
+                <label class="performance-field">Contenido autorizado
+                  <select id="rightsGrantAssets" multiple size="6"></select>
+                </label>
+              </div>
+              <div class="rights-wizard-step" data-step="4" hidden>
+                <fieldset class="rights-fieldset">
+                  <legend>Plataformas</legend>
+                  <label><input type="checkbox" name="rightsPlatform" value="tiktok"> TikTok</label>
+                  <label><input type="checkbox" name="rightsPlatform" value="youtube"> YouTube</label>
+                  <label><input type="checkbox" name="rightsPlatform" value="instagram"> Instagram</label>
+                  <label><input type="checkbox" name="rightsPlatform" value="facebook"> Facebook</label>
+                </fieldset>
+              </div>
+              <div class="rights-wizard-step" data-step="5" hidden>
+                <fieldset class="rights-fieldset">
+                  <legend>Acciones permitidas</legend>
+                  <label><input type="checkbox" name="rightsAction" value="access"> Acceder</label>
+                  <label><input type="checkbox" name="rightsAction" value="transcribe"> Transcribir</label>
+                  <label><input type="checkbox" name="rightsAction" value="edit" checked> Editar</label>
+                  <label><input type="checkbox" name="rightsAction" value="subtitle"> Subtítulos</label>
+                  <label><input type="checkbox" name="rightsAction" value="publish" checked> Publicar</label>
+                  <label><input type="checkbox" name="rightsAction" value="deliver"> Entregar</label>
+                  <label><input type="checkbox" name="rightsAction" value="monetize"> Monetizar</label>
+                </fieldset>
+              </div>
+              <div class="rights-wizard-step" data-step="6" hidden>
+                <label class="rights-check"><input id="rightsCommercial" type="checkbox"> Uso comercial</label>
+                <label class="rights-check"><input id="rightsMonetization" type="checkbox"> Monetización</label>
+                <label class="rights-check"><input id="rightsPaidPromotion" type="checkbox"> Publicidad pagada</label>
+                <label class="rights-check"><input id="rightsAgency" type="checkbox"> Servicio de agencia</label>
+                <label class="rights-check"><input id="rightsAgencyChannel" type="checkbox"> Cuentas de agencia</label>
+                <label class="rights-check"><input id="rightsCreatorChannel" type="checkbox"> Cuentas del creador</label>
+              </div>
+              <div class="rights-wizard-step" data-step="7" hidden>
+                <label class="performance-field">Territorio
+                  <input id="rightsTerritories" value="CO" maxlength="300" placeholder="CO, MX o *">
+                </label>
+                <label class="performance-field">Inicio UTC
+                  <input id="rightsGrantStart" type="datetime-local" required>
+                </label>
+                <label class="performance-field">Fin UTC
+                  <input id="rightsGrantEnd" type="datetime-local">
+                </label>
+              </div>
+              <div class="rights-wizard-step" data-step="8" hidden>
+                <label class="rights-check"><input id="rightsAttribution" type="checkbox"> Requiere atribución</label>
+                <label class="rights-check"><input id="rightsSublicensing" type="checkbox"> Permite sublicencia</label>
+                <label class="performance-field">Restricciones
+                  <textarea id="rightsLimitations" rows="4" maxlength="4000"></textarea>
+                </label>
+              </div>
+              <div class="rights-wizard-step" data-step="9" hidden>
+                <div id="rightsEvidenceWizardStatus" class="rights-evidence-status">
+                  La evidencia se podrá cargar desde el detalle de la autorización después de crear el borrador.
+                </div>
+              </div>
+              <div class="rights-wizard-step" data-step="10" hidden>
+                <div id="rightsWizardSummary" class="rights-summary"></div>
+                <label class="rights-check">
+                  <input id="rightsSubmitConfirmation" type="checkbox">
+                  Confirmo que revisé las condiciones y deseo enviar esta autorización a revisión.
+                </label>
+              </div>
+              <p id="rightsWizardError" class="rights-wizard-error" role="alert"></p>
+              <div class="rights-wizard-actions">
+                <button id="rightsWizardPrevious" class="secondary-button" type="button">Anterior</button>
+                <button id="rightsWizardNext" class="primary-button" type="button">Siguiente</button>
+                <button id="rightsWizardSubmit" class="primary-button" type="button" hidden>Enviar a revisión</button>
+              </div>
+            </form>
+          </div>
         </section>
       </div>
       <section class="performance-panel rights-panel">
         <p class="eyebrow">ESTADO Y AUDITORÍA</p>
         <div id="rightsGrants" class="rights-list"></div>
+        <section id="rightsEvidencePanel" class="rights-evidence-panel" hidden>
+          <div class="rights-evidence-heading">
+            <div>
+              <p class="eyebrow">EXPEDIENTE DE AUTORIZACIÓN</p>
+              <h3 id="rightsEvidenceGrantTitle">Evidencias</h3>
+            </div>
+            <button id="rightsEvidenceClose" class="icon-button" type="button" aria-label="Cerrar evidencias">×</button>
+          </div>
+          <div id="rightsEvidenceDrop" class="rights-evidence-drop" tabindex="0">
+            <input id="rightsEvidenceFile" type="file" accept=".pdf,.jpg,.jpeg,.png,.webp,application/pdf,image/jpeg,image/png,image/webp" hidden>
+            <strong>Arrastra una evidencia aquí</strong>
+            <span>PDF, JPG, PNG o WEBP · máximo 25 MB</span>
+            <button id="rightsEvidenceChoose" class="secondary-button" type="button">Seleccionar archivo</button>
+          </div>
+          <progress id="rightsEvidenceProgress" max="100" value="0" hidden></progress>
+          <label class="performance-field">Tipo de evidencia
+            <select id="rightsEvidenceType">
+              <option>Contrato firmado</option>
+              <option>Licencia firmada</option>
+              <option>Correo electrónico</option>
+              <option>Conversación con manager</option>
+              <option>Autorización escrita</option>
+              <option>Captura de pantalla</option>
+              <option>Video o fragmento de stream</option>
+              <option>Declaración pública</option>
+              <option>Otro</option>
+            </select>
+          </label>
+          <label class="performance-field">Notas de revisión
+            <textarea id="rightsEvidenceNotes" rows="3" maxlength="4000"></textarea>
+          </label>
+          <div id="rightsEvidenceList" class="rights-evidence-list"></div>
+        </section>
         <div id="rightsAudit" class="rights-list"></div>
+      </section>
+    </section>
+
+    <section class="view" id="agencyView" aria-label="ViralClip Agency">
+      <div class="library-toolbar">
+        <div>
+          <p class="eyebrow">OPERACIÓN COMERCIAL</p>
+          <h2>ViralClip Agency</h2>
+          <p class="section-description">Clientes, proyectos, entregables y finanzas de la agencia.</p>
+        </div>
+        <span class="privacy-badge"><span aria-hidden="true">◈</span> DATOS LOCALES</span>
+      </div>
+      <div id="agencyDashboard" class="performance-stats"></div>
+      <div class="agency-grid">
+        <section class="performance-panel">
+          <p class="eyebrow">CRM</p>
+          <h3>Registrar cliente</h3>
+          <form id="agencyClientForm" class="rights-form">
+            <label class="performance-field">Nombre comercial
+              <input id="agencyClientName" required maxlength="200">
+            </label>
+            <label class="performance-field">Tipo
+              <select id="agencyClientType">
+                <option>Streamer</option>
+                <option>Manager</option>
+                <option>Agencia de talentos</option>
+                <option>Productora</option>
+                <option>Empresa</option>
+                <option>Marca</option>
+                <option>Creador independiente</option>
+              </select>
+            </label>
+            <label class="performance-field">Email
+              <input id="agencyClientEmail" type="email" maxlength="254">
+            </label>
+            <label class="performance-field">Estado
+              <select id="agencyClientStatus">
+                <option>LEAD</option><option>CONTACTED</option><option>QUALIFIED</option>
+                <option>PROPOSAL_SENT</option><option>NEGOTIATING</option>
+                <option>ACTIVE</option><option>PAUSED</option>
+              </select>
+            </label>
+            <button class="secondary-button" type="submit">Crear cliente</button>
+          </form>
+        </section>
+        <section class="performance-panel">
+          <p class="eyebrow">CLIENTES</p>
+          <h3>Agenda comercial</h3>
+          <label class="collection-search agency-search">
+            <input id="agencyClientSearch" type="search" placeholder="Buscar cliente" aria-label="Buscar cliente">
+          </label>
+          <div id="agencyClients" class="rights-list"></div>
+          <nav id="agencyClientsPagination" class="list-pagination" aria-live="polite" hidden></nav>
+        </section>
+      </div>
+      <div class="agency-grid">
+        <section class="performance-panel">
+          <p class="eyebrow">COMERCIAL</p>
+          <h3>Servicio y cotización</h3>
+          <form id="agencyServiceForm" class="rights-form">
+            <label class="performance-field">Código
+              <input id="agencyServiceCode" maxlength="50" required placeholder="CLIPS-MENSUAL">
+            </label>
+            <label class="performance-field">Nombre
+              <input id="agencyServiceName" maxlength="200" required>
+            </label>
+            <label class="performance-field">Precio en pesos menores
+              <input id="agencyServicePrice" type="number" min="0" step="1" value="0" required>
+            </label>
+            <button class="secondary-button" type="submit">Crear servicio</button>
+          </form>
+          <div id="agencyServices" class="rights-list"></div>
+        </section>
+        <section class="performance-panel">
+          <p class="eyebrow">FINANZAS</p>
+          <h3>Resumen operativo</h3>
+          <div id="agencyFinance" class="rights-list"></div>
+          <form id="agencyPaymentForm" class="rights-form">
+            <label class="performance-field">Cliente
+              <select id="agencyPaymentClient" required></select>
+            </label>
+            <label class="performance-field">Importe en COP menores
+              <input id="agencyPaymentAmount" type="number" min="1" step="1" required>
+            </label>
+            <label class="performance-field">Referencia
+              <input id="agencyPaymentReference" maxlength="200">
+            </label>
+            <label class="performance-field">Fecha de pago
+              <input id="agencyPaymentDate" type="datetime-local" required>
+            </label>
+            <button class="secondary-button" type="submit">Registrar pago</button>
+          </form>
+        </section>
+      </div>
+      <div class="agency-grid">
+        <section class="performance-panel">
+          <p class="eyebrow">COTIZACIONES</p>
+          <h3>Crear propuesta</h3>
+          <form id="agencyQuoteForm" class="rights-form">
+            <label class="performance-field">Cliente
+              <select id="agencyQuoteClient" required></select>
+            </label>
+            <label class="performance-field">Servicio
+              <select id="agencyQuoteService"></select>
+            </label>
+            <label class="performance-field">Descripción
+              <input id="agencyQuoteDescription" maxlength="300" value="Servicio de clipping" required>
+            </label>
+            <label class="performance-field">Cantidad
+              <input id="agencyQuoteQuantity" type="number" min="1" value="1" required>
+            </label>
+            <label class="performance-field">Precio unitario COP
+              <input id="agencyQuoteUnit" type="number" min="0" step="1" value="0" required>
+            </label>
+            <label class="performance-field">Descuento línea COP
+              <input id="agencyQuoteDiscount" type="number" min="0" step="1" value="0">
+            </label>
+            <label class="performance-field">Descuento global COP
+              <input id="agencyQuoteGlobalDiscount" type="number" min="0" step="1" value="0">
+            </label>
+            <label class="performance-field">Validez
+              <input id="agencyQuoteValidUntil" type="date">
+            </label>
+            <label class="performance-field">Condiciones
+              <textarea id="agencyQuoteTerms" rows="3" maxlength="8000"></textarea>
+            </label>
+            <button class="secondary-button" type="submit">Crear cotización</button>
+          </form>
+        </section>
+        <section class="performance-panel">
+          <p class="eyebrow">PROYECTOS</p>
+          <h3>Operación mensual</h3>
+          <form id="agencyProjectForm" class="rights-form">
+            <label class="performance-field">Cliente
+              <select id="agencyProjectClient" required></select>
+            </label>
+            <label class="performance-field">Acuerdo aceptado
+              <select id="agencyProjectEngagement"></select>
+            </label>
+            <label class="performance-field">Nombre del proyecto
+              <input id="agencyProjectName" maxlength="200" required>
+            </label>
+            <label class="performance-field">Fecha límite
+              <input id="agencyProjectDeadline" type="date">
+            </label>
+            <label class="performance-field">Presupuesto COP
+              <input id="agencyProjectBudget" type="number" min="0" step="1" value="0">
+            </label>
+            <button class="secondary-button" type="submit">Crear proyecto</button>
+          </form>
+          <div id="agencyProjects" class="rights-list"></div>
+        </section>
+      </div>
+      <div class="agency-grid">
+        <section class="performance-panel">
+          <p class="eyebrow">PRODUCCIÓN</p>
+          <h3>Lotes y clips</h3>
+          <form id="agencyBatchForm" class="rights-form">
+            <label class="performance-field">Proyecto
+              <select id="agencyBatchProject" required></select>
+            </label>
+            <label class="performance-field">Job existente
+              <select id="agencyBatchJob"></select>
+            </label>
+            <label class="performance-field">Objetivo de clips
+              <input id="agencyBatchTarget" type="number" min="0" max="1000" value="0">
+            </label>
+            <button class="secondary-button" type="submit">Crear lote</button>
+          </form>
+          <div id="agencyBatches" class="rights-list"></div>
+        </section>
+        <section class="performance-panel">
+          <p class="eyebrow">ENTREGABLES Y APROBACIONES</p>
+          <h3>Bandeja comercial</h3>
+          <div id="agencyDeliverables" class="rights-list"></div>
+        </section>
+      </div>
+      <section class="performance-panel agency-panel">
+        <p class="eyebrow">ACTIVIDAD</p>
+        <div id="agencyAudit" class="rights-list"></div>
       </section>
     </section>
 
@@ -506,6 +802,6 @@
   </main>
 
   <div class="toast" id="toast" role="status" aria-live="polite"></div>
-  <script src="/static/app.js?v=rights-manager-1"></script>
+  <script src="/static/app.js?v=agency-v3"></script>
 </body>
 </html>

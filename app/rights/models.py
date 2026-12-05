@@ -30,10 +30,53 @@ class RepresentativeCreate(BaseModel):
     email: str = Field(default="", max_length=254)
     phone: str = Field(default="", max_length=50)
     authority_status: Literal["UNVERIFIED", "VERIFIED", "REJECTED"] = "UNVERIFIED"
+    identity_status: Literal["UNVERIFIED", "IDENTITY_CHECKED", "REJECTED"] = "UNVERIFIED"
     authority_scope: str = Field(default="", max_length=2000)
     authority_start: datetime | None = None
     authority_end: datetime | None = None
     verification_notes: str = Field(default="", max_length=4000)
+    authority_evidence_id: str | None = Field(default=None, max_length=64)
+
+
+class RepresentativeVerification(BaseModel):
+    identity_status: Literal["UNVERIFIED", "IDENTITY_CHECKED", "REJECTED"]
+    authority_status: Literal["UNVERIFIED", "VERIFIED", "REJECTED"]
+    authority_scope: str = Field(min_length=1, max_length=2000)
+    verification_notes: str = Field(default="", max_length=4000)
+    evidence_id: str = Field(min_length=1, max_length=64)
+    reviewed_by: str = Field(default="Operador local", max_length=200)
+
+
+class EvidenceReview(BaseModel):
+    verification_status: Literal["PENDING", "VERIFIED", "REJECTED"]
+    verification_notes: str = Field(default="", max_length=4000)
+    reviewed_by: str = Field(default="Operador local", max_length=200)
+
+
+class GrantDraft(BaseModel):
+    payload: dict = Field(default_factory=dict)
+
+
+class GrantRenew(BaseModel):
+    title: str | None = Field(default=None, max_length=300)
+    validity_start: datetime | None = None
+    validity_end: datetime | None = None
+    territory_scope: list[str] | None = None
+    language_scope: list[str] | None = None
+    commercial_use_allowed: bool | None = None
+    monetization_allowed: bool | None = None
+    attribution_required: bool | None = None
+    sublicensing_allowed: bool | None = None
+    agency_service_allowed: bool | None = None
+    client_delivery_allowed: bool | None = None
+    publication_on_creator_accounts_allowed: bool | None = None
+    publication_on_agency_accounts_allowed: bool | None = None
+    paid_promotion_allowed: bool | None = None
+    revenue_terms: str | None = Field(default=None, max_length=4000)
+    limitations: str | None = Field(default=None, max_length=4000)
+    platforms: list[str] | None = None
+    actions: list[str] | None = None
+    asset_ids: list[str] | None = None
 
 
 class HolderCreate(BaseModel):

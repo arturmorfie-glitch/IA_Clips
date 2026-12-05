@@ -21,6 +21,10 @@ const state = {
   previewVideo: null,
   previewBusy: false,
   previewGeneration: 0,
+  rightsWizardStep: 0,
+  rightsDraftId: sessionStorage.getItem("viralclipRightsDraft") || crypto.randomUUID(),
+  rightsEvidenceGrant: null,
+  agencyPage: 1,
 };
 
 function toast(message) {
@@ -1427,12 +1431,14 @@ async function rightsJson(url, options) {
 
 async function loadRights() {
   try {
-    const [dashboard, creators, holders, grants, audit] = await Promise.all([
+    const [dashboard, creators, holders, grants, audit, representatives, assets] = await Promise.all([
       rightsJson("/api/rights/dashboard"),
       rightsJson("/api/rights/creators"),
       rightsJson("/api/rights/holders"),
       rightsJson("/api/rights/grants"),
       rightsJson("/api/rights/audit?limit=20"),
+      rightsJson("/api/rights/representatives"),
+      rightsJson("/api/rights/assets"),
     ]);
     document.getElementById("rightsDashboard").innerHTML = [
       ["Creadores", dashboard.creators],
@@ -1450,17 +1456,27 @@ async function loadRights() {
     for (const [selectId, items, label] of [
       ["rightsGrantCreator", creators, "display_name"],
       ["rightsGrantHolder", holders, "name"],
+      ["rightsRepresentativeCreator", creators, "display_name"],
+      ["rightsGrantRepresentative", representatives.filter(item =>
+        item.identity_status === "IDENTITY_CHECKED" && item.authority_status === "VERIFIED"
+      ), "name"],
     ]) {
       const select = document.getElementById(selectId);
       select.innerHTML = `<option value="">Seleccionar ${selectId.includes("Creator") ? "creador" : "titular"}</option>` +
         items.map(item => `<option value="${item.id}">${escapeHtml(item[label])}</option>`).join("");
     }
+    const assetsSelect = document.getElementById("rightsGrantAssets");
+    assetsSelect.innerHTML = assets.map(item =>
+      `<option value="${item.id}">${escapeHtml(item.original_filename || item.source_title || item.id)}</option>`
+    ).join("");
 
     document.getElementById("rightsGrants").innerHTML = grants.length
       ? grants.map(item => `<article class="rights-row rights-grant-row" data-grant-id="${item.id}">
           <strong>${escapeHtml(item.title)}</strong>
           <small>${escapeHtml(item.creator_name)} · ${escapeHtml(item.holder_name)} · ${escapeHtml(item.approval_status)}</small>
           <div class="rights-actions">
+            <button type="button" data-rights-evidence="${item.id}" data-rights-title="${escapeHtml(item.title)}">Evidencias</button>
+            ${item.approval_status !== "DRAFT" ? '<button type="button" data-rights-renew="true">Renovar versión</button>' : ""}
             ${item.approval_status === "DRAFT" ? '<button type="button" data-rights-transition="submit">Enviar a revisión</button>' : ""}
             ${item.approval_status === "PENDING_REVIEW" ? '<button type="button" data-rights-transition="approve">Aprobar</button><button type="button" data-rights-transition="reject">Rechazar</button>' : ""}
             ${item.approval_status === "ACTIVE" ? '<button type="button" data-rights-transition="suspend">Suspender</button><button type="button" data-rights-transition="revoke">Revocar</button>' : ""}
@@ -1488,13 +1504,512 @@ async function loadRights() {
       });
     });
 
+    document.querySelectorAll("[data-rights-evidence]").forEach(button => {
+      button.addEventListener("click", () => openRightsEvidence(
+        button.dataset.rightsEvidence,
+        button.dataset.rightsTitle,
+      ));
+    });
+    document.querySelectorAll("[data-rights-renew]").forEach(button => {
+      button.addEventListener("click", async () => {
+        if (!window.confirm("¿Crear una nueva versión inmutable de esta autorización?")) return;
+        const row = button.closest("[data-grant-id]");
+        try {
+          await rightsJson(`/api/rights/grants/${row.dataset.grantId}/renew`, {
+            method: "PUT",
+            headers: {"Content-Type": "application/json"},
+            body: "{}",
+          });
+          toast("Nueva versión creada en borrador.");
+          await loadRights();
+        } catch (error) {
+          toast(error.message);
+        }
+      });
+    });
+
     document.getElementById("rightsAudit").innerHTML = audit.length
       ? audit.map(item => `<article class="rights-row"><strong>${escapeHtml(item.event_type)}</strong><small>${escapeHtml(item.created_at)} · ${escapeHtml(item.entity_type)} · ${escapeHtml(item.actor || "")}</small></article>`).join("")
       : '<div class="empty-state"><span>◇</span><p>Sin eventos de auditoría.</p></div>';
+    await restoreRightsDraft();
+    renderRightsWizard();
   } catch (error) {
     toast(error.message);
   }
 }
+
+let rightsEvidenceSelectedFile = null;
+
+async function openRightsEvidence(grantId, title) {
+  state.rightsEvidenceGrant = grantId;
+  document.getElementById("rightsEvidenceGrantTitle").textContent = title;
+  document.getElementById("rightsEvidencePanel").hidden = false;
+  await refreshRightsEvidence();
+  document.getElementById("rightsEvidencePanel").scrollIntoView({behavior: "smooth", block: "start"});
+}
+
+async function refreshRightsEvidence() {
+  if (!state.rightsEvidenceGrant) return;
+  try {
+    const evidence = await rightsJson(
+      `/api/rights/grants/${encodeURIComponent(state.rightsEvidenceGrant)}/evidence`
+    );
+    const container = document.getElementById("rightsEvidenceList");
+    container.innerHTML = evidence.length
+      ? evidence.map(item => `
+        <article class="rights-evidence-row" data-evidence-id="${item.id}">
+          <div>
+            <strong>${escapeHtml(item.original_filename)}</strong>
+            <small>${escapeHtml(item.evidence_type || "Evidencia")} · ${escapeHtml(item.created_at)}</small>
+            <code>${escapeHtml(item.sha256)}</code>
+            <span class="rights-evidence-status ${item.verification_status.toLowerCase()}">${escapeHtml(item.verification_status)}</span>
+          </div>
+          <div class="rights-evidence-actions">
+            <button type="button" data-evidence-action="download">Consultar</button>
+            ${item.verification_status !== "VERIFIED"
+              ? '<button type="button" data-evidence-action="verify">Aceptar</button>'
+              : ""}
+            ${item.verification_status !== "REJECTED"
+              ? '<button type="button" data-evidence-action="reject">Rechazar corrección</button>'
+              : ""}
+          </div>
+          ${item.verification_notes
+            ? `<small>Notas: ${escapeHtml(item.verification_notes)}</small>`
+            : ""}
+        </article>
+      `).join("")
+      : '<div class="empty-state"><span>◇</span><p>No hay evidencias cargadas.</p></div>';
+    container.querySelectorAll("[data-evidence-action]").forEach(button => {
+      button.addEventListener("click", () => handleRightsEvidenceAction(button));
+    });
+  } catch (error) {
+    toast(error.message);
+  }
+}
+
+async function handleRightsEvidenceAction(button) {
+  const row = button.closest("[data-evidence-id]");
+  const evidenceId = row.dataset.evidenceId;
+  const action = button.dataset.evidenceAction;
+  if (action === "download") {
+    window.open(`/api/rights/evidence/${encodeURIComponent(evidenceId)}`, "_blank", "noopener");
+    return;
+  }
+  if (!window.confirm(action === "verify"
+    ? "¿Aceptar esta evidencia para sustentar una autorización?"
+    : "¿Registrar que esta evidencia fue rechazada o requiere corrección?")) return;
+  const status = action === "verify" ? "VERIFIED" : "REJECTED";
+  try {
+    await rightsJson(`/api/rights/evidence/${encodeURIComponent(evidenceId)}/review`, {
+      method: "POST",
+      headers: {"Content-Type": "application/json"},
+      body: JSON.stringify({
+        verification_status: status,
+        verification_notes: document.getElementById("rightsEvidenceNotes").value.trim(),
+        reviewed_by: "Operador local",
+      }),
+    });
+    toast(status === "VERIFIED" ? "Evidencia aceptada." : "Corrección registrada.");
+    await refreshRightsEvidence();
+    await loadRights();
+  } catch (error) {
+    toast(error.message);
+  }
+}
+
+async function sha256File(file) {
+  const buffer = await file.arrayBuffer();
+  const digest = await crypto.subtle.digest("SHA-256", buffer);
+  return [...new Uint8Array(digest)].map(byte => byte.toString(16).padStart(2, "0")).join("");
+}
+
+function validateRightsEvidenceFile(file) {
+  if (!file) return "Selecciona un archivo.";
+  if (file.size > 25 * 1024 * 1024) return "La evidencia excede el límite de 25 MB.";
+  if (!/\.(pdf|jpe?g|png|webp)$/i.test(file.name)) return "Formato no admitido.";
+  return "";
+}
+
+async function uploadRightsEvidence(file) {
+  const error = validateRightsEvidenceFile(file);
+  if (error) {
+    toast(error);
+    return;
+  }
+  if (!state.rightsEvidenceGrant) {
+    toast("Abre primero una autorización.");
+    return;
+  }
+  try {
+    await sha256File(file);
+  } catch {
+    toast("No fue posible calcular SHA-256 en el navegador.");
+    return;
+  }
+  const progress = document.getElementById("rightsEvidenceProgress");
+  progress.hidden = false;
+  progress.value = 0;
+  const form = new FormData();
+  form.append("evidence_type", document.getElementById("rightsEvidenceType").value);
+  form.append("submitted_by", "Operador local");
+  form.append("verification_status", "PENDING");
+  form.append("verification_notes", document.getElementById("rightsEvidenceNotes").value.trim());
+  form.append("file", file, file.name);
+  await new Promise((resolve, reject) => {
+    const request = new XMLHttpRequest();
+    request.open("POST", `/api/rights/grants/${encodeURIComponent(state.rightsEvidenceGrant)}/evidence`);
+    request.upload.addEventListener("progress", event => {
+      if (event.lengthComputable) progress.value = Math.round(event.loaded / event.total * 100);
+    });
+    request.addEventListener("load", () => {
+      if (request.status >= 200 && request.status < 300) resolve();
+      else {
+        try { reject(new Error(JSON.parse(request.responseText).detail)); }
+        catch { reject(new Error("No fue posible cargar la evidencia.")); }
+      }
+    });
+    request.addEventListener("error", () => reject(new Error("No fue posible cargar la evidencia.")));
+    request.send(form);
+  }).then(async () => {
+    progress.value = 100;
+    toast("Evidencia cargada. Pendiente de revisión.");
+    await refreshRightsEvidence();
+  }).catch(error => toast(error.message));
+}
+
+document.getElementById("rightsEvidenceChoose").addEventListener("click", () =>
+  document.getElementById("rightsEvidenceFile").click()
+);
+document.getElementById("rightsEvidenceFile").addEventListener("change", event => {
+  rightsEvidenceSelectedFile = event.target.files[0] || null;
+  uploadRightsEvidence(rightsEvidenceSelectedFile);
+});
+document.getElementById("rightsEvidenceDrop").addEventListener("dragover", event => {
+  event.preventDefault();
+  event.currentTarget.classList.add("dragging");
+});
+document.getElementById("rightsEvidenceDrop").addEventListener("dragleave", event =>
+  event.currentTarget.classList.remove("dragging")
+);
+document.getElementById("rightsEvidenceDrop").addEventListener("drop", event => {
+  event.preventDefault();
+  event.currentTarget.classList.remove("dragging");
+  uploadRightsEvidence(event.dataTransfer.files[0]);
+});
+document.getElementById("rightsEvidenceClose").addEventListener("click", () => {
+  document.getElementById("rightsEvidencePanel").hidden = true;
+  state.rightsEvidenceGrant = null;
+});
+
+async function agencyJson(url, options) {
+  const response = await fetch(url, options);
+  const data = await response.json();
+  if (!response.ok) throw new Error(data.detail || "No fue posible completar la operación.");
+  return data;
+}
+
+async function loadAgency() {
+  try {
+    const [dashboard, clients, services, finance, audit, quotes, projects, engagements, batches, deliverables, jobs] = await Promise.all([
+      agencyJson("/api/agency/dashboard"),
+      agencyJson(`/api/agency/clients?page=${state.agencyPage}&page_size=10&search=${encodeURIComponent(document.getElementById("agencyClientSearch").value || "")}`),
+      agencyJson("/api/agency/services"),
+      agencyJson("/api/agency/finance/summary"),
+      agencyJson("/api/agency/audit?limit=20"),
+      agencyJson("/api/agency/quotes?page_size=100"),
+      agencyJson("/api/agency/projects?page_size=100"),
+      agencyJson("/api/agency/engagements"),
+      agencyJson("/api/agency/batches"),
+      agencyJson("/api/agency/deliverables?page_size=100"),
+      fetch("/api/jobs").then(response => response.json()),
+    ]);
+    document.getElementById("agencyDashboard").innerHTML = [
+      ["Clientes activos", dashboard.active_clients],
+      ["Prospectos", dashboard.leads],
+      ["Propuestas", dashboard.pending_quotes],
+      ["Proyectos activos", dashboard.active_projects],
+      ["Pendientes", dashboard.clips_pending_review],
+      ["Entregados", dashboard.clips_delivered],
+      ["Publicados", dashboard.clips_published],
+    ].map(([label, value]) => `<article class="performance-stat"><span>${escapeHtml(label)}</span><strong>${value}</strong></article>`).join("");
+    document.getElementById("agencyClients").innerHTML = clients.items.length
+      ? clients.items.map(item => `
+        <article class="rights-row">
+          <strong>${escapeHtml(item.display_name)}</strong>
+          <small>${escapeHtml(item.client_type)} · ${escapeHtml(item.status)} · ${item.project_count} proyectos</small>
+          ${item.email ? `<small>${escapeHtml(item.email)}</small>` : ""}
+        </article>`).join("")
+      : '<div class="empty-state"><span>◇</span><p>No hay clientes registrados.</p></div>';
+    renderPagination(
+      document.getElementById("agencyClientsPagination"),
+      clients.total,
+      clients.page,
+      10,
+      page => {
+        state.agencyPage = page;
+        loadAgency();
+      },
+    );
+    document.getElementById("agencyServices").innerHTML = services.length
+      ? services.map(item => `
+        <article class="rights-row">
+          <strong>${escapeHtml(item.name)}</strong>
+          <small>${escapeHtml(item.service_code)} · ${escapeHtml(item.billing_model)} · ${Number(item.default_price_minor).toLocaleString("es-CO")} ${escapeHtml(item.currency)}</small>
+        </article>`).join("")
+      : '<div class="empty-state"><span>◇</span><p>No hay servicios configurados.</p></div>';
+    document.getElementById("agencyFinance").innerHTML = `
+      <article class="rights-row"><strong>Pagos recibidos</strong><small>${Number(finance.payments_received_minor).toLocaleString("es-CO")} COP menores</small></article>
+      <article class="rights-row"><strong>Gastos registrados</strong><small>${Number(finance.expenses_minor).toLocaleString("es-CO")} COP menores</small></article>
+      <article class="rights-row"><strong>Margen operativo</strong><small>${Number(finance.operating_margin_minor).toLocaleString("es-CO")} COP menores</small></article>`;
+    document.getElementById("agencyAudit").innerHTML = audit.length
+      ? audit.map(item => `<article class="rights-row"><strong>${escapeHtml(item.event_type)}</strong><small>${escapeHtml(item.created_at)} · ${escapeHtml(item.entity_type)} · ${escapeHtml(item.actor || "")}</small></article>`).join("")
+      : '<div class="empty-state"><span>◇</span><p>Sin actividad registrada.</p></div>';
+    const paymentSelect = document.getElementById("agencyPaymentClient");
+    if (paymentSelect.dataset.loaded !== "true") {
+      paymentSelect.innerHTML = `<option value="">Seleccionar cliente</option>` +
+        clients.items.map(item => `<option value="${item.id}">${escapeHtml(item.display_name)}</option>`).join("");
+      paymentSelect.dataset.loaded = "true";
+    }
+    const quoteClient = document.getElementById("agencyQuoteClient");
+    const projectClient = document.getElementById("agencyProjectClient");
+    const quoteOptions = `<option value="">Seleccionar cliente</option>` +
+      clients.items.map(item => `<option value="${item.id}">${escapeHtml(item.display_name)}</option>`).join("");
+    quoteClient.innerHTML = quoteOptions;
+    projectClient.innerHTML = quoteOptions;
+    document.getElementById("agencyQuoteService").innerHTML =
+      `<option value="">Concepto personalizado</option>` +
+      services.map(item => `<option value="${item.id}" data-price="${item.default_price_minor}" data-name="${escapeHtml(item.name)}">${escapeHtml(item.name)}</option>`).join("");
+    document.getElementById("agencyProjectEngagement").innerHTML =
+      `<option value="">Sin acuerdo</option>` +
+      engagements.filter(item => item.status === "ACTIVE").map(item =>
+        `<option value="${item.id}">${escapeHtml(item.agreement_reference)}</option>`
+      ).join("");
+    document.getElementById("agencyProjects").innerHTML = projects.items.length
+      ? projects.items.map(item => `
+        <article class="rights-row" data-agency-project="${item.id}">
+          <strong>${escapeHtml(item.name)}</strong>
+          <small>${escapeHtml(item.project_code)} · ${escapeHtml(item.client_name)} · ${escapeHtml(item.status)}</small>
+          ${item.deadline ? `<small>Entrega: ${escapeHtml(item.deadline)}</small>` : ""}
+        </article>`).join("")
+      : '<div class="empty-state"><span>◇</span><p>No hay proyectos registrados.</p></div>';
+    document.getElementById("agencyBatchProject").innerHTML =
+      `<option value="">Seleccionar proyecto</option>` +
+      projects.items.map(item => `<option value="${item.id}">${escapeHtml(item.project_code)} · ${escapeHtml(item.name)}</option>`).join("");
+    document.getElementById("agencyBatchJob").innerHTML =
+      `<option value="">Sin job vinculado</option>` +
+      jobs.map(item => `<option value="${item.id}">${escapeHtml(item.filename)} · ${escapeHtml(item.status)}</option>`).join("");
+    document.getElementById("agencyBatches").innerHTML = batches.length
+      ? batches.map(item => `
+        <article class="rights-row">
+          <strong>Lote ${escapeHtml(item.id.slice(0, 8))}</strong>
+          <small>${escapeHtml(item.status)} · objetivo ${item.clips_target} · generados ${item.clips_generated}</small>
+          ${item.source_job_id ? `<button type="button" class="secondary-button" data-open-job="${escapeHtml(item.source_job_id)}">Abrir Sala de corte</button>` : ""}
+        </article>`).join("")
+      : '<div class="empty-state"><span>◇</span><p>No hay lotes registrados.</p></div>';
+    document.querySelectorAll("[data-open-job]").forEach(button =>
+      button.addEventListener("click", () => openReview(button.dataset.openJob))
+    );
+    document.getElementById("agencyDeliverables").innerHTML = deliverables.items.length
+      ? deliverables.items.map(item => `
+        <article class="rights-row" data-agency-deliverable="${item.id}">
+          <strong>${escapeHtml(item.clip_id)}</strong>
+          <small>${escapeHtml(item.status)} · ${escapeHtml(item.filename_reference)}</small>
+          ${item.status === "DRAFT" || item.status === "INTERNAL_REVIEW"
+            ? '<button type="button" data-deliverable-action="INTERNAL_REVIEW">Revisión interna</button>'
+            : ""}
+          ${item.status === "INTERNAL_REVIEW"
+            ? '<button type="button" data-deliverable-action="CLIENT_REVIEW">Enviar a cliente</button>'
+            : ""}
+          ${item.status === "CLIENT_REVIEW"
+            ? '<button type="button" data-deliverable-action="APPROVED">Aprobar cliente</button><button type="button" data-deliverable-action="REJECTED">Rechazar</button>'
+            : ""}
+        </article>`).join("")
+      : '<div class="empty-state"><span>◇</span><p>No hay entregables registrados.</p></div>';
+    document.querySelectorAll("[data-deliverable-action]").forEach(button =>
+      button.addEventListener("click", async () => {
+        const row = button.closest("[data-agency-deliverable]");
+        const target = button.dataset.deliverableAction;
+        if (target === "APPROVED" && !window.confirm("¿Registrar aprobación manual del cliente?")) return;
+        try {
+          await agencyJson(`/api/agency/deliverables/${row.dataset.agencyDeliverable}/status`, {
+            method: "PUT",
+            headers: {"Content-Type": "application/json"},
+            body: JSON.stringify({
+              status: target,
+              reviewer: "Operador local",
+              channel: "MANUAL",
+              comments: "",
+            }),
+          });
+          toast("Estado del entregable actualizado.");
+          await loadAgency();
+        } catch (error) {
+          toast(error.message);
+        }
+      })
+    );
+  } catch (error) {
+    toast(error.message);
+  }
+}
+
+document.getElementById("agencyClientSearch").addEventListener("input", () => {
+  state.agencyPage = 1;
+  loadAgency();
+});
+
+document.getElementById("agencyClientForm").addEventListener("submit", async event => {
+  event.preventDefault();
+  try {
+    await agencyJson("/api/agency/clients", {
+      method: "POST",
+      headers: {"Content-Type": "application/json"},
+      body: JSON.stringify({
+        client_type: document.getElementById("agencyClientType").value,
+        display_name: document.getElementById("agencyClientName").value.trim(),
+        email: document.getElementById("agencyClientEmail").value.trim(),
+        status: document.getElementById("agencyClientStatus").value,
+      }),
+    });
+    event.target.reset();
+    toast("Cliente registrado.");
+    await loadAgency();
+  } catch (error) {
+    toast(error.message);
+  }
+});
+
+document.getElementById("agencyServiceForm").addEventListener("submit", async event => {
+  event.preventDefault();
+  try {
+    await agencyJson("/api/agency/services", {
+      method: "POST",
+      headers: {"Content-Type": "application/json"},
+      body: JSON.stringify({
+        service_code: document.getElementById("agencyServiceCode").value.trim(),
+        name: document.getElementById("agencyServiceName").value.trim(),
+        default_price_minor: Number(document.getElementById("agencyServicePrice").value),
+        currency: "COP",
+        billing_model: "FIXED_PROJECT",
+      }),
+    });
+    event.target.reset();
+    toast("Servicio registrado.");
+    await loadAgency();
+  } catch (error) {
+    toast(error.message);
+  }
+});
+
+document.getElementById("agencyPaymentForm").addEventListener("submit", async event => {
+  event.preventDefault();
+  const dateValue = document.getElementById("agencyPaymentDate").value;
+  try {
+    await agencyJson("/api/agency/payments", {
+      method: "POST",
+      headers: {"Content-Type": "application/json"},
+      body: JSON.stringify({
+        client_id: document.getElementById("agencyPaymentClient").value,
+        amount_minor: Number(document.getElementById("agencyPaymentAmount").value),
+        transaction_reference: document.getElementById("agencyPaymentReference").value.trim(),
+        paid_at: new Date(dateValue).toISOString(),
+        currency: "COP",
+      }),
+    });
+    event.target.reset();
+    toast("Pago registrado.");
+    await loadAgency();
+  } catch (error) {
+    toast(error.message);
+  }
+});
+
+document.getElementById("agencyQuoteService").addEventListener("change", event => {
+  const selected = event.target.selectedOptions[0];
+  if (selected?.dataset.price) {
+    document.getElementById("agencyQuoteUnit").value = selected.dataset.price;
+    document.getElementById("agencyQuoteDescription").value = selected.dataset.name || "Servicio";
+  }
+});
+
+document.getElementById("agencyQuoteForm").addEventListener("submit", async event => {
+  event.preventDefault();
+  const quantity = Number(document.getElementById("agencyQuoteQuantity").value);
+  const unit = Number(document.getElementById("agencyQuoteUnit").value);
+  const discount = Number(document.getElementById("agencyQuoteDiscount").value || 0);
+  try {
+    const created = await agencyJson("/api/agency/quotes", {
+      method: "POST",
+      headers: {"Content-Type": "application/json"},
+      body: JSON.stringify({
+        client_id: document.getElementById("agencyQuoteClient").value,
+        currency: "COP",
+        discount_minor: Number(document.getElementById("agencyQuoteGlobalDiscount").value || 0),
+        valid_until: document.getElementById("agencyQuoteValidUntil").value || null,
+        terms_snapshot: document.getElementById("agencyQuoteTerms").value.trim(),
+        items: [{
+          service_id: document.getElementById("agencyQuoteService").value || null,
+          description: document.getElementById("agencyQuoteDescription").value.trim(),
+          quantity,
+          unit_price_minor: unit,
+          discount_minor: discount,
+        }],
+      }),
+    });
+    if (!window.confirm(`Cotización ${created.quote_number} creada por ${created.total_minor.toLocaleString("es-CO")} COP. ¿Aceptar ahora y crear el acuerdo comercial?`)) {
+      await loadAgency();
+      return;
+    }
+    await agencyJson(`/api/agency/quotes/${created.id}/accept`, {method: "POST"});
+    toast("Cotización aceptada y acuerdo creado.");
+    await loadAgency();
+  } catch (error) {
+    toast(error.message);
+  }
+});
+
+document.getElementById("agencyProjectForm").addEventListener("submit", async event => {
+  event.preventDefault();
+  try {
+    await agencyJson("/api/agency/projects", {
+      method: "POST",
+      headers: {"Content-Type": "application/json"},
+      body: JSON.stringify({
+        client_id: document.getElementById("agencyProjectClient").value,
+        engagement_id: document.getElementById("agencyProjectEngagement").value || null,
+        name: document.getElementById("agencyProjectName").value.trim(),
+        deadline: document.getElementById("agencyProjectDeadline").value || null,
+        estimated_budget_minor: Number(document.getElementById("agencyProjectBudget").value || 0),
+        currency: "COP",
+      }),
+    });
+    event.target.reset();
+    toast("Proyecto creado.");
+    await loadAgency();
+  } catch (error) {
+    toast(error.message);
+  }
+});
+
+document.getElementById("agencyBatchForm").addEventListener("submit", async event => {
+  event.preventDefault();
+  try {
+    await agencyJson("/api/agency/batches", {
+      method: "POST",
+      headers: {"Content-Type": "application/json"},
+      body: JSON.stringify({
+        project_id: document.getElementById("agencyBatchProject").value,
+        source_job_id: document.getElementById("agencyBatchJob").value || null,
+        clips_target: Number(document.getElementById("agencyBatchTarget").value || 0),
+      }),
+    });
+    event.target.reset();
+    toast("Lote de producción creado.");
+    await loadAgency();
+  } catch (error) {
+    toast(error.message);
+  }
+});
 
 document.getElementById("rightsCreatorForm").addEventListener("submit", async event => {
   event.preventEvent?.();
@@ -1537,38 +2052,206 @@ document.getElementById("rightsHolderForm").addEventListener("submit", async eve
   }
 });
 
-document.getElementById("rightsGrantForm").addEventListener("submit", async event => {
+document.getElementById("rightsRepresentativeForm").addEventListener("submit", async event => {
   event.preventDefault();
+  const identityVerified = document.getElementById("rightsRepresentativeIdentity").checked;
+  const authorityVerified = document.getElementById("rightsRepresentativeVerified").checked;
   try {
-    const platforms = [...document.querySelectorAll('input[name="rightsPlatform"]:checked')].map(item => item.value);
-    const actions = [...document.querySelectorAll('input[name="rightsAction"]:checked')].map(item => item.value);
-    const start = document.getElementById("rightsGrantStart").value;
-    const end = document.getElementById("rightsGrantEnd").value;
-    await rightsJson("/api/rights/grants", {
+    await rightsJson("/api/rights/representatives", {
       method: "POST",
       headers: {"Content-Type": "application/json"},
       body: JSON.stringify({
-        creator_id: document.getElementById("rightsGrantCreator").value,
-        rights_holder_id: document.getElementById("rightsGrantHolder").value,
-        title: document.getElementById("rightsGrantTitle").value.trim(),
-        validity_start: new Date(start).toISOString(),
-        validity_end: end ? new Date(end).toISOString() : null,
-        territory_scope: ["CO", "*"],
-        commercial_use_allowed: document.getElementById("rightsCommercial").checked,
-        monetization_allowed: document.getElementById("rightsMonetization").checked,
-        agency_service_allowed: document.getElementById("rightsAgency").checked,
-        publication_on_agency_accounts_allowed: document.getElementById("rightsAgencyChannel").checked,
-        publication_on_creator_accounts_allowed: true,
-        platforms,
-        actions,
-        asset_ids: [],
+        creator_id: document.getElementById("rightsRepresentativeCreator").value,
+        name: document.getElementById("rightsRepresentativeName").value.trim(),
+        organization: document.getElementById("rightsRepresentativeOrganization").value.trim(),
+        authority_status: authorityVerified ? "VERIFIED" : "UNVERIFIED",
+        identity_status: identityVerified ? "IDENTITY_CHECKED" : "UNVERIFIED",
+        authority_scope: document.getElementById("rightsRepresentativeScope").value.trim(),
+        authority_evidence_id: document.getElementById("rightsRepresentativeEvidence").value.trim() || null,
       }),
     });
     event.target.reset();
-    toast("Borrador de autorización creado.");
+    toast("Representante registrado.");
     await loadRights();
   } catch (error) {
     toast(error.message);
+  }
+});
+
+const rightsWizardSteps = [
+  "Creador",
+  "Titular",
+  "Representante",
+  "Contenido",
+  "Plataformas",
+  "Acciones",
+  "Monetización",
+  "Territorio y vigencia",
+  "Restricciones",
+  "Evidencias",
+  "Resumen",
+];
+
+function rightsWizardPayload() {
+  const territories = document.getElementById("rightsTerritories").value
+    .split(",").map(item => item.trim()).filter(Boolean);
+  return {
+    creator_id: document.getElementById("rightsGrantCreator").value,
+    rights_holder_id: document.getElementById("rightsGrantHolder").value,
+    representative_id: document.getElementById("rightsGrantRepresentative").value || null,
+    title: document.getElementById("rightsGrantTitle").value.trim(),
+    asset_ids: [...document.getElementById("rightsGrantAssets").selectedOptions].map(item => item.value),
+    platforms: [...document.querySelectorAll('input[name="rightsPlatform"]:checked')].map(item => item.value),
+    actions: [...document.querySelectorAll('input[name="rightsAction"]:checked')].map(item => item.value),
+    commercial_use_allowed: document.getElementById("rightsCommercial").checked,
+    monetization_allowed: document.getElementById("rightsMonetization").checked,
+    paid_promotion_allowed: document.getElementById("rightsPaidPromotion").checked,
+    agency_service_allowed: document.getElementById("rightsAgency").checked,
+    publication_on_agency_accounts_allowed: document.getElementById("rightsAgencyChannel").checked,
+    publication_on_creator_accounts_allowed: document.getElementById("rightsCreatorChannel").checked,
+    territory_scope: territories.length ? territories : [],
+    validity_start: document.getElementById("rightsGrantStart").value
+      ? new Date(document.getElementById("rightsGrantStart").value).toISOString()
+      : null,
+    validity_end: document.getElementById("rightsGrantEnd").value
+      ? new Date(document.getElementById("rightsGrantEnd").value).toISOString()
+      : null,
+    attribution_required: document.getElementById("rightsAttribution").checked,
+    sublicensing_allowed: document.getElementById("rightsSublicensing").checked,
+    limitations: document.getElementById("rightsLimitations").value.trim(),
+  };
+}
+
+async function saveRightsDraft() {
+  sessionStorage.setItem("viralclipRightsDraft", state.rightsDraftId);
+  try {
+    await rightsJson(`/api/rights/drafts/${encodeURIComponent(state.rightsDraftId)}`, {
+      method: "PUT",
+      headers: {"Content-Type": "application/json"},
+      body: JSON.stringify({payload: rightsWizardPayload()}),
+    });
+  } catch (error) {
+    document.getElementById("rightsWizardError").textContent =
+      "No se pudo guardar el borrador automáticamente: " + error.message;
+  }
+}
+
+async function restoreRightsDraft() {
+  try {
+    const draft = await rightsJson(`/api/rights/drafts/${encodeURIComponent(state.rightsDraftId)}`);
+    const payload = draft.payload || {};
+    const setValue = (id, value) => {
+      const element = document.getElementById(id);
+      if (element && value !== undefined && value !== null) element.value = value;
+    };
+    setValue("rightsGrantCreator", payload.creator_id);
+    setValue("rightsGrantHolder", payload.rights_holder_id);
+    setValue("rightsGrantRepresentative", payload.representative_id);
+    setValue("rightsGrantTitle", payload.title);
+    setValue("rightsTerritories", (payload.territory_scope || ["CO"]).join(", "));
+    setValue("rightsLimitations", payload.limitations);
+    document.getElementById("rightsCommercial").checked = Boolean(payload.commercial_use_allowed);
+    document.getElementById("rightsMonetization").checked = Boolean(payload.monetization_allowed);
+    document.getElementById("rightsPaidPromotion").checked = Boolean(payload.paid_promotion_allowed);
+    document.getElementById("rightsAgency").checked = Boolean(payload.agency_service_allowed);
+    document.getElementById("rightsAgencyChannel").checked = Boolean(payload.publication_on_agency_accounts_allowed);
+    document.getElementById("rightsCreatorChannel").checked = Boolean(payload.publication_on_creator_accounts_allowed);
+  } catch (error) {
+    if (error.message !== "Borrador no encontrado.") return;
+  }
+}
+
+function validateRightsWizardStep(step) {
+  const payload = rightsWizardPayload();
+  if (step === 0 && !payload.creator_id) return "Selecciona el creador.";
+  if (step === 1 && (!payload.rights_holder_id || !payload.title)) return "Selecciona el titular y escribe el título.";
+  if (step === 3 && !payload.asset_ids.length) return "Selecciona al menos un contenido autorizado.";
+  if (step === 4 && !payload.platforms.length) return "Selecciona al menos una plataforma.";
+  if (step === 5 && !payload.actions.length) return "Selecciona al menos una acción.";
+  if (step === 7 && (!payload.validity_start || payload.territory_scope.length === 0)) return "Indica territorio e inicio de vigencia.";
+  if (step === 10 && !document.getElementById("rightsSubmitConfirmation").checked) return "Confirma explícitamente el envío.";
+  return "";
+}
+
+function renderRightsWizard() {
+  const step = state.rightsWizardStep;
+  document.querySelectorAll(".rights-wizard-step").forEach(element => {
+    element.hidden = Number(element.dataset.step) !== step;
+  });
+  document.getElementById("rightsWizardStepLabel").textContent =
+    `Paso ${step + 1} de ${rightsWizardSteps.length} · ${rightsWizardSteps[step]}`;
+  document.getElementById("rightsWizardProgress").style.width =
+    `${((step + 1) / rightsWizardSteps.length) * 100}%`;
+  document.getElementById("rightsWizardPrevious").disabled = step === 0;
+  document.getElementById("rightsWizardNext").hidden = step === rightsWizardSteps.length - 1;
+  document.getElementById("rightsWizardSubmit").hidden = step !== rightsWizardSteps.length - 1;
+  document.getElementById("rightsWizardError").textContent = "";
+  if (step === 10) {
+    const payload = rightsWizardPayload();
+    document.getElementById("rightsWizardSummary").innerHTML = `
+      <strong>${escapeHtml(payload.title)}</strong>
+      <small>Vigencia desde ${escapeHtml(payload.validity_start || "sin definir")}${payload.validity_end ? " hasta " + escapeHtml(payload.validity_end) : " sin vencimiento"}</small>
+      <small>Territorios: ${escapeHtml(payload.territory_scope.join(", ") || "ninguno")}</small>
+      <small>Plataformas: ${escapeHtml(payload.platforms.join(", ") || "ninguna")}</small>
+      <small>Acciones: ${escapeHtml(payload.actions.join(", ") || "ninguna")}</small>
+      <small>Comercial: ${payload.commercial_use_allowed ? "Sí" : "No"} · Monetización: ${payload.monetization_allowed ? "Sí" : "No"} · Publicidad pagada: ${payload.paid_promotion_allowed ? "Sí" : "No"}</small>
+    `;
+  }
+}
+
+document.getElementById("rightsWizardPrevious").addEventListener("click", () => {
+  if (state.rightsWizardStep > 0) state.rightsWizardStep -= 1;
+  saveRightsDraft();
+  renderRightsWizard();
+});
+
+document.getElementById("rightsWizardNext").addEventListener("click", () => {
+  const error = validateRightsWizardStep(state.rightsWizardStep);
+  if (error) {
+    document.getElementById("rightsWizardError").textContent = error;
+    return;
+  }
+  state.rightsWizardStep += 1;
+  saveRightsDraft();
+  renderRightsWizard();
+});
+
+document.getElementById("rightsGrantForm").addEventListener("submit", event => event.preventDefault());
+document.querySelectorAll("#rightsGrantForm input, #rightsGrantForm select, #rightsGrantForm textarea")
+  .forEach(element => element.addEventListener("change", saveRightsDraft));
+
+document.getElementById("rightsWizardSubmit").addEventListener("click", async () => {
+  const error = validateRightsWizardStep(10);
+  if (error) {
+    document.getElementById("rightsWizardError").textContent = error;
+    return;
+  }
+  const payload = rightsWizardPayload();
+  if (!payload.validity_start) {
+    document.getElementById("rightsWizardError").textContent = "Indica el inicio de vigencia.";
+    return;
+  }
+  try {
+    const created = await rightsJson("/api/rights/grants", {
+      method: "POST",
+      headers: {"Content-Type": "application/json"},
+      body: JSON.stringify(payload),
+    });
+    const submitted = await rightsJson(`/api/rights/grants/${created.id}/submit`, {
+      method: "POST",
+      headers: {"Content-Type": "application/json"},
+      body: JSON.stringify({approved_by: "Operador local", notes: "Enviado desde asistente completo"}),
+    });
+    sessionStorage.removeItem("viralclipRightsDraft");
+    state.rightsDraftId = crypto.randomUUID();
+    state.rightsWizardStep = 0;
+    document.getElementById("rightsGrantForm").reset();
+    document.getElementById("rightsSubmitConfirmation").checked = false;
+    toast(`Autorización creada y enviada a revisión · ${submitted.id}`);
+    renderRightsWizard();
+    await loadRights();
+  } catch (error) {
+    document.getElementById("rightsWizardError").textContent = error.message;
   }
 });
 
@@ -1582,6 +2265,7 @@ document.querySelectorAll(".nav-item").forEach(button => button.addEventListener
     jobs: ["jobsView", "Trabajos"],
     performance: ["performanceView", "Rendimiento"],
     rights: ["rightsView", "Rights Manager"],
+    agency: ["agencyView", "ViralClip Agency"],
   };
   const [viewId, title] = names[button.dataset.view];
   document.getElementById(viewId).classList.add("active");
@@ -1593,6 +2277,7 @@ document.querySelectorAll(".nav-item").forEach(button => button.addEventListener
     loadPublishing();
   }
   if (viewId === "rightsView") loadRights();
+  if (viewId === "agencyView") loadAgency();
 }));
 
 const performanceForm = document.getElementById("performanceForm");

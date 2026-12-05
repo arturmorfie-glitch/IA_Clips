@@ -88,6 +88,24 @@ class RightsPolicyService:
                     ).fetchone()
                     if not representative or representative["authority_status"] != "VERIFIED":
                         reasons.append(("REPRESENTATIVE_NOT_VERIFIED", "Las facultades del representante no están verificadas."))
+                    elif representative["identity_status"] != "IDENTITY_CHECKED":
+                        reasons.append(("REPRESENTATIVE_IDENTITY_UNVERIFIED", "La identidad del representante no está comprobada."))
+                    else:
+                        evidence_id = representative["authority_evidence_id"]
+                        if not evidence_id:
+                            evidence_link = conn.execute(
+                                """SELECT evidence_id FROM rights_representative_evidence
+                                   WHERE representative_id=? LIMIT 1""",
+                                (representative["id"],),
+                            ).fetchone()
+                            evidence_id = evidence_link["evidence_id"] if evidence_link else None
+                        evidence_ok = bool(evidence_id and conn.execute(
+                            """SELECT 1 FROM rights_evidence
+                               WHERE id=? AND verification_status='VERIFIED'""",
+                            (evidence_id,),
+                        ).fetchone())
+                        if not evidence_ok:
+                            reasons.append(("REPRESENTATIVE_EVIDENCE_MISSING", "No existe evidencia aceptada de las facultades del representante."))
                 if use_context in {"AGENCY_SERVICE", "AGENCY_CHANNEL", "COMMERCIAL_CAMPAIGN", "PAID_ADVERTISING"}:
                     if not grant["commercial_use_allowed"]:
                         reasons.append(("COMMERCIAL_USE_DENIED", "La autorización no permite uso comercial."))

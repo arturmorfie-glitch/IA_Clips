@@ -73,7 +73,9 @@ from publishing import (
 )
 from rights.migration import migrate as migrate_rights
 from rights.policy import RightsPolicyService
-from rights.routes import configure_rights_db, make_router as make_rights_router
+from rights.routes import configure_rights_db, configure_rights_evidence_dir, make_router as make_rights_router
+from agency.migration import migrate as migrate_agency
+from agency.routes import configure_agency_db, make_router as make_agency_router
 
 
 def valid_meta_webhook_signature(signature, body, app_secret):
@@ -110,6 +112,8 @@ tunnel_app = FastAPI(title="ViralClip Meta callback", docs_url=None, redoc_url=N
 RIGHTS_EVIDENCE_DIR = ROOT / "Rights" / "Evidence"
 rights_router, rights_policy = make_rights_router(DB, RIGHTS_EVIDENCE_DIR)
 app.include_router(rights_router)
+agency_router = make_agency_router(DB)
+app.include_router(agency_router)
 
 
 class LimitUploadBody:
@@ -411,6 +415,9 @@ def init_db():
         )
     migrate_rights(DB)
     configure_rights_db(DB)
+    configure_rights_evidence_dir(RIGHTS_EVIDENCE_DIR)
+    migrate_agency(DB)
+    configure_agency_db(DB)
 
 
 
@@ -502,23 +509,6 @@ def worker():
                 clips = json.loads(row["decisions"])["approved"]
             if clips:
                 quality = row["quality"] if row["quality"] in QUALITY_PROFILES else "ultra"
-                with db() as conn:
-                    asset = conn.execute(
-                        "SELECT id FROM rights_assets WHERE source_job_id=? ORDER BY created_at DESC LIMIT 1",
-                        (jid,),
-                    ).fetchone()
-                    if asset:
-                        active_grant = conn.execute(
-                            """SELECT g.id FROM rights_grants g
-                               JOIN rights_grant_assets ga ON ga.grant_id=g.id
-                               WHERE ga.asset_id=? AND g.approval_status='ACTIVE'
-                               LIMIT 1""",
-                            (asset["id"],),
-                        ).fetchone()
-                        if not active_grant:
-                            raise RuntimeError(
-                                "Exportación comercial bloqueada: el asset no tiene una autorización activa."
-                            )
                 result = render_revision(source, jid, analysis, clips, update, quality)
                 with db() as conn:
                     asset = conn.execute(

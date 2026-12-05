@@ -30,6 +30,7 @@ El centro de procesamiento es el equipo de `C:\viralclip`: los vídeos, las tran
 22. [Limitaciones conocidas](#limitaciones-conocidas)
 23. [Solución de problemas](#solución-de-problemas)
 24. [Rights Manager](#rights-manager)
+25. [ViralClip Agency](#viralclip-agency)
 
 ---
 
@@ -1090,7 +1091,7 @@ Set-Location 'C:\viralclip\app'
 Resultado comprobado en el equipo:
 
 ```text
-Ran 82 tests
+Ran 107 tests
 OK
 ```
 
@@ -1210,6 +1211,11 @@ ViralClip incluye una primera implementación local de gestión de derechos audi
 - Creadores, representantes, titulares de derechos, assets y autorizaciones.
 - Estados: `DRAFT`, `PENDING_REVIEW`, `ACTIVE`, `REJECTED`, `SUSPENDED`, `EXPIRED`, `REVOKED` y `DISPUTED`.
 - Evidencias almacenadas fuera de `app/static`, en `C:\viralclip\Rights\Evidence`, con identificadores aleatorios y hash SHA-256.
+- Carga visual por arrastre o selector, con progreso, firma de archivo y revisión de evidencias.
+- Asistente de autorización de 11 pasos con borradores recuperables.
+- Representantes diferenciados por identidad comprobada y facultades verificadas.
+- Renovación mediante nuevas versiones; los clips conservan la versión histórica.
+- Evidencias aceptadas no pueden borrarse ni rechazarse silenciosamente mediante la aplicación.
 - Motor central `RightsPolicyService` para plataforma, acción, territorio, vigencia, contexto comercial, evidencia y representante.
 - Vinculación de clips con el asset y la versión de autorización utilizada.
 - Bloqueo de publicación desde el endpoint y una nueva comprobación antes del envío al trabajador.
@@ -1226,8 +1232,12 @@ APIs principales:
 - `GET|POST /api/rights/assets`
 - `GET|POST /api/rights/grants`
 - `POST /api/rights/grants/{id}/submit|approve|reject|suspend|revoke`
+- `PUT /api/rights/grants/{id}/renew`
+- `PUT|GET /api/rights/drafts/{id}`
 - `GET|POST /api/rights/grants/{id}/evidence`
 - `GET /api/rights/evidence/{id}`
+- `POST /api/rights/evidence/{id}/review`
+- `POST /api/rights/representatives/{id}/verify`
 - `POST /api/rights/evaluate`
 - `GET /api/rights/audit`
 
@@ -1236,6 +1246,117 @@ Para probar el módulo sobre datos temporales:
 ```powershell
 Set-Location 'C:\viralclip\app'
 & 'C:\viralclip\venv\Scripts\python.exe' -m unittest test_rights.py -v
+```
+
+### Operación diaria de derechos
+
+1. Registra el creador y el titular.
+2. Registra al representante y adjunta una evidencia aceptada.
+3. Comprueba identidad y alcance antes de marcarlo como autorizado.
+4. Usa el asistente de 11 pasos y selecciona asset, plataformas, acciones y contexto comercial.
+5. Crea el borrador y carga evidencias desde la ficha de la autorización.
+6. Revisa cada documento y acepta o rechaza su verificación.
+7. Envía la autorización a revisión y aprueba únicamente si existe evidencia verificada.
+8. Asocia el asset y procesa la transmisión normalmente.
+9. Publica o entrega únicamente después de una nueva evaluación del motor.
+10. Renueva creando una versión nueva; no sobrescribas la versión histórica.
+11. Revoca para bloquear nuevas operaciones comerciales y conserva la auditoría.
+
+### Restauración
+
+- Antes de cada migración Rights Manager crea `C:\viralclip\Logs\viralclip.rights-backup.sqlite`.
+- Detén ViralClip antes de copiar o restaurar la base.
+- Copia la base original a una ruta segura y restaura mediante el mecanismo de archivos local:
+
+```powershell
+Copy-Item 'C:\viralclip\Logs\viralclip.rights-backup.sqlite' 'C:\viralclip\Logs\viralclip.db' -Force
+.\run_ui.bat
+```
+
+## ViralClip Agency
+
+Documentación operativa de piloto:
+
+- [PILOT_RUNBOOK.md](PILOT_RUNBOOK.md)
+- [PILOT_READINESS_REPORT.md](PILOT_READINESS_REPORT.md)
+
+ViralClip Agency administra la operación comercial local sobre los módulos audiovisuales y de derechos existentes.
+
+### CRM y comercial
+
+- Clientes, contactos y relaciones con creadores de Rights Manager.
+- Servicios y paquetes configurables.
+- Cotizaciones calculadas con importes enteros en unidades menores.
+- Descuentos, acuerdos comerciales y proyectos independientes.
+- Estados comerciales y archivado lógico.
+
+### Operación
+
+- Proyectos, tareas y lotes de producción vinculados a jobs y assets existentes.
+- Entregables asociados a clips, assets, grants y versiones históricas.
+- Aprobaciones internas y del cliente.
+- Destinos de publicación para cuentas del creador o de la agencia.
+- Planes de publicación revalidados mediante `RightsPolicyService`.
+
+### Finanzas
+
+- Pagos, periodos de facturación y asignaciones.
+- Gastos directos por proyecto.
+- Margen operativo calculado a partir de pagos registrados menos gastos.
+- Referencias de transacción protegidas contra duplicados.
+- Importes en unidades menores; no se usan valores monetarios flotantes.
+
+### API principal
+
+- `GET /api/agency/dashboard`
+- `GET|POST /api/agency/clients`
+- `POST /api/agency/contacts`
+- `POST /api/agency/client-creators`
+- `GET|POST /api/agency/services`
+- `GET|POST /api/agency/service-packages`
+- `GET|POST /api/agency/quotes`
+- `POST /api/agency/quotes/{id}/accept`
+- `GET|POST /api/agency/engagements`
+- `GET|POST /api/agency/projects`
+- `PUT /api/agency/projects/{id}/status`
+- `GET|POST /api/agency/tasks`
+- `GET|POST /api/agency/batches`
+- `GET|POST /api/agency/deliverables`
+- `PUT /api/agency/deliverables/{id}/status`
+- `POST /api/agency/publication-targets`
+- `POST /api/agency/posting-plans`
+- `GET|POST /api/agency/payments`
+- `GET|POST /api/agency/expenses`
+- `POST /api/agency/billing-periods`
+- `POST /api/agency/payment-allocations`
+- `GET /api/agency/finance/summary`
+- `GET /api/agency/audit`
+- `POST /api/agency/simulation/run`
+
+La interfaz está disponible en la sección principal `Agency`.
+
+### Operación visual completada de la Fase 3.1
+
+- Cotizaciones con selección de cliente, servicio, conceptos, cantidades, descuentos y validez.
+- Aceptación automática de cotización que crea o vincula un acuerdo comercial.
+- Proyectos con cliente, acuerdo, fecha límite y presupuesto.
+- Creación de lotes vinculados a proyectos y jobs existentes.
+- Apertura directa de la Sala de corte desde un lote.
+- Bandeja de entregables con revisión interna, envío al cliente y aprobación/rechazo manual.
+- Controles de publicación por cuenta del creador o cuenta de agencia.
+- Revalidación central de derechos antes de iniciar un plan de publicación.
+- Integración de planes Agency con el flujo de publicación OAuth existente.
+
+Las publicaciones reales no se consideran probadas por las pruebas unitarias; requieren cuentas, permisos y confirmación del proveedor autorizados.
+
+### Backup de Agency
+
+La migración V3 crea automáticamente `C:\viralclip\Logs\viralclip.agency-backup.sqlite`.
+
+```powershell
+# Detener la aplicación antes de restaurar manualmente
+Copy-Item 'C:\viralclip\Logs\viralclip.agency-backup.sqlite' 'C:\viralclip\Logs\viralclip.db' -Force
+.\run_ui.bat
 ```
 
 ## Versión y alcance de esta guía
@@ -1249,6 +1370,6 @@ Esta guía describe la implementación encontrada en `C:\viralclip`, incluyendo:
 - 32 GB de RAM;
 - NVIDIA RTX 5060 con 8 GB;
 - SSD Kingston de 1 TB;
-- 87 pruebas locales ejecutadas correctamente;
+- 107 pruebas locales ejecutadas correctamente;
 - funcionamiento local en el puerto 8000;
 - publicación opcional a YouTube, TikTok e Instagram.
