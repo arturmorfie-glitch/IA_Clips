@@ -6,7 +6,7 @@
   <meta name="theme-color" content="#080a10">
   <meta name="description" content="ViralClip Studio convierte tus vídeos en clips verticales listos para publicar.">
   <title>ViralClip Studio</title>
-  <link rel="stylesheet" href="/static/styles.css?v=niche-profiles-2">
+  <link rel="stylesheet" href="/static/styles.css?v=rights-manager-1">
 </head>
 <body>
   <aside class="sidebar" aria-label="Navegación principal">
@@ -27,6 +27,9 @@
       </button>
       <button class="nav-item" data-view="performance" type="button" aria-label="Rendimiento">
         <span class="nav-icon" aria-hidden="true">↗</span><span class="nav-label">Rendimiento</span>
+      </button>
+      <button class="nav-item" data-view="rights" type="button" aria-label="Rights Manager">
+        <span class="nav-icon" aria-hidden="true">§</span><span class="nav-label">Rights Manager</span>
       </button>
     </nav>
     <div class="sidebar-bottom">
@@ -202,6 +205,94 @@
       </div>
       <div id="jobsList" class="jobs-list"></div>
       <nav id="jobsPagination" class="list-pagination" aria-label="Paginación de trabajos" aria-live="polite" hidden></nav>
+    </section>
+
+    <section class="view" id="rightsView" aria-label="Rights Manager">
+      <div class="library-toolbar">
+        <div>
+          <p class="eyebrow">GOBIERNO DE DERECHOS</p>
+          <h2>Rights Manager</h2>
+          <p class="section-description">Autorizaciones verificables, evidencias y permisos comerciales.</p>
+        </div>
+        <span class="privacy-badge"><span aria-hidden="true">◈</span> CONTROL LOCAL</span>
+      </div>
+      <div id="rightsDashboard" class="performance-stats"></div>
+      <div class="rights-grid">
+        <section class="performance-panel">
+          <p class="eyebrow">CREADORES</p>
+          <h3>Registrar creador</h3>
+          <form id="rightsCreatorForm" class="rights-form">
+            <label class="performance-field">Nombre visible
+              <input id="rightsCreatorName" required maxlength="200">
+            </label>
+            <label class="performance-field">Tipo
+              <select id="rightsCreatorType">
+                <option>Streamer</option><option>Influencer</option><option>Podcaster</option>
+                <option>Cantante</option><option>Artista</option><option>Deportista</option>
+                <option>Figura pública</option><option>Marca</option><option>Otro</option>
+              </select>
+            </label>
+            <label class="performance-field">País
+              <input id="rightsCreatorCountry" maxlength="100" placeholder="Colombia">
+            </label>
+            <button class="secondary-button" type="submit">Crear creador</button>
+          </form>
+          <form id="rightsHolderForm" class="rights-form rights-holder-form">
+            <label class="performance-field">Titular de derechos
+              <input id="rightsHolderName" required maxlength="200" placeholder="Persona o entidad">
+            </label>
+            <label class="performance-field">Tipo
+              <input id="rightsHolderType" required maxlength="100" value="Creador">
+            </label>
+            <button class="secondary-button" type="submit">Crear titular</button>
+          </form>
+          <div id="rightsCreators" class="rights-list"></div>
+        </section>
+        <section class="performance-panel">
+          <p class="eyebrow">AUTORIZACIONES</p>
+          <h3>Crear autorización</h3>
+          <form id="rightsGrantForm" class="rights-form">
+            <label class="performance-field">Creador
+              <select id="rightsGrantCreator" required></select>
+            </label>
+            <label class="performance-field">Titular
+              <select id="rightsGrantHolder" required></select>
+            </label>
+            <label class="performance-field">Título
+              <input id="rightsGrantTitle" required maxlength="300">
+            </label>
+            <label class="performance-field">Inicio UTC
+              <input id="rightsGrantStart" type="datetime-local" required>
+            </label>
+            <label class="performance-field">Fin UTC
+              <input id="rightsGrantEnd" type="datetime-local">
+            </label>
+            <label class="rights-check"><input id="rightsCommercial" type="checkbox"> Uso comercial</label>
+            <label class="rights-check"><input id="rightsMonetization" type="checkbox"> Monetización</label>
+            <label class="rights-check"><input id="rightsAgency" type="checkbox"> Servicio de agencia</label>
+            <label class="rights-check"><input id="rightsAgencyChannel" type="checkbox"> Cuentas de agencia</label>
+            <fieldset class="rights-fieldset">
+              <legend>Plataformas</legend>
+              <label><input type="checkbox" name="rightsPlatform" value="tiktok"> TikTok</label>
+              <label><input type="checkbox" name="rightsPlatform" value="youtube"> YouTube</label>
+              <label><input type="checkbox" name="rightsPlatform" value="instagram"> Instagram</label>
+            </fieldset>
+            <fieldset class="rights-fieldset">
+              <legend>Acciones</legend>
+              <label><input type="checkbox" name="rightsAction" value="edit" checked> Editar</label>
+              <label><input type="checkbox" name="rightsAction" value="publish" checked> Publicar</label>
+              <label><input type="checkbox" name="rightsAction" value="monetize"> Monetizar</label>
+              <label><input type="checkbox" name="rightsAction" value="deliver"> Entregar</label>
+            </fieldset>
+            <button class="secondary-button" type="submit">Guardar borrador</button>
+          </form>
+        </section>
+      </div>
+      <section class="performance-panel rights-panel">
+        <p class="eyebrow">ESTADO Y AUDITORÍA</p>
+        <div id="rightsGrants" class="rights-list"></div>
+        <div id="rightsAudit" class="rights-list"></div>
+      </section>
     </section>
 
     <section class="view" id="performanceView" aria-label="Aprendizaje del rendimiento">
@@ -415,6 +506,6 @@
   </main>
 
   <div class="toast" id="toast" role="status" aria-live="polite"></div>
-  <script src="/static/app.js?v=niche-profiles-2"></script>
+  <script src="/static/app.js?v=rights-manager-1"></script>
 </body>
 </html>

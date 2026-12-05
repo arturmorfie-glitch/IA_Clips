@@ -71,6 +71,9 @@ from publishing import (
     upload_video,
     refresh_tokens, tiktok_status, instagram_status, youtube_session_status, youtube_video_id,
 )
+from rights.migration import migrate as migrate_rights
+from rights.policy import RightsPolicyService
+from rights.routes import configure_rights_db, make_router as make_rights_router
 
 
 def valid_meta_webhook_signature(signature, body, app_secret):
@@ -104,6 +107,9 @@ async def lifespan(app):
 
 app = FastAPI(title="ViralClip Studio", version="2.1", lifespan=lifespan)
 tunnel_app = FastAPI(title="ViralClip Meta callback", docs_url=None, redoc_url=None, openapi_url=None)
+RIGHTS_EVIDENCE_DIR = ROOT / "Rights" / "Evidence"
+rights_router, rights_policy = make_rights_router(DB, RIGHTS_EVIDENCE_DIR)
+app.include_router(rights_router)
 
 
 class LimitUploadBody:
@@ -403,6 +409,8 @@ def init_db():
                WHERE status='uploading' OR (status='queued' AND connection_id IS NULL)""",
             (now(),),
         )
+    migrate_rights(DB)
+    configure_rights_db(DB)
 
 
 
@@ -494,7 +502,56 @@ def worker():
                 clips = json.loads(row["decisions"])["approved"]
             if clips:
                 quality = row["quality"] if row["quality"] in QUALITY_PROFILES else "ultra"
+                with db() as conn:
+                    asset = conn.execute(
+                        "SELECT id FROM rights_assets WHERE source_job_id=? ORDER BY created_at DESC LIMIT 1",
+                        (jid,),
+                    ).fetchone()
+                    if asset:
+                        active_grant = conn.execute(
+                            """SELECT g.id FROM rights_grants g
+                               JOIN rights_grant_assets ga ON ga.grant_id=g.id
+                               WHERE ga.asset_id=? AND g.approval_status='ACTIVE'
+                               LIMIT 1""",
+                            (asset["id"],),
+                        ).fetchone()
+                        if not active_grant:
+                            raise RuntimeError(
+                                "Exportación comercial bloqueada: el asset no tiene una autorización activa."
+                            )
                 result = render_revision(source, jid, analysis, clips, update, quality)
+                with db() as conn:
+                    asset = conn.execute(
+                        "SELECT id FROM rights_assets WHERE source_job_id=? ORDER BY created_at DESC LIMIT 1",
+                        (jid,),
+                    ).fetchone()
+                    if asset:
+                        grant = conn.execute(
+                            """SELECT g.id,g.version FROM rights_grants g
+                               JOIN rights_grant_assets ga ON ga.grant_id=g.id
+                               WHERE ga.asset_id=? AND g.approval_status='ACTIVE'
+                               ORDER BY g.updated_at DESC LIMIT 1""",
+                            (asset["id"],),
+                        ).fetchone()
+                        if grant:
+                            project = result.get("video") or jid
+                            for item in result.get("items", []):
+                                clip_file = item.get("file")
+                                clip_id = item.get("clip_id")
+                                if clip_file and clip_id:
+                                    snapshot = json.dumps({
+                                        "grant_id": grant["id"],
+                                        "grant_version": grant["version"],
+                                        "linked_at": now(),
+                                    }, ensure_ascii=False)
+                                    conn.execute(
+                                        """INSERT OR REPLACE INTO rights_clip_links
+                                           (id,source_asset_id,grant_id,grant_version,project,clip_file,
+                                            clip_id,linked_at,rights_snapshot)
+                                           VALUES (?,?,?,?,?,?,?,?,?)""",
+                                        (uuid.uuid4().hex, asset["id"], grant["id"], grant["version"],
+                                         project, clip_file, clip_id, now(), snapshot),
+                                    )
             else:
                 result = {key: analysis[key] for key in ("clips", "requested_clips", "selection_note", "stage_seconds")}
                 if row["decisions"] is not None:
@@ -521,6 +578,24 @@ def enqueue(jid, path, clip_count=TOP_N, quality="ultra", review=False, goal="ba
         (id, filename, status, progress, source_path, clip_count, quality, review, goal, created_at, updated_at)
         VALUES (?, ?, 'queued', 'En cola', ?, ?, ?, ?, ?, ?, ?)""",
         (jid, Path(path).name, str(path), clip_count, quality, int(review), goal, now(), now()))
+        if conn.execute(
+            "SELECT 1 FROM sqlite_master WHERE type='table' AND name='rights_assets'"
+        ).fetchone():
+            asset_id = uuid.uuid4().hex
+            digest = file_digest(Path(path))
+            conn.execute(
+                """INSERT OR IGNORE INTO rights_assets
+                   (id,creator_id,source_job_id,source_type,source_url,source_title,
+                    source_description,original_filename,original_sha256,imported_at,status,
+                    created_at,updated_at)
+                   VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+                (asset_id, None, jid, "local_file", "", Path(path).stem,
+                 "", Path(path).name, digest, now(), "PENDING_REVIEW", now(), now()),
+            )
+            conn.execute(
+                """UPDATE rights_assets SET source_job_id=? WHERE original_sha256=? AND source_job_id IS NULL""",
+                (jid, digest),
+            )
     start_worker()
 
 
@@ -996,9 +1071,36 @@ def library():
             thumbnail = PurePosixPath(filename).with_suffix(".jpg").as_posix()
             if not (project / thumbnail).is_file():
                 thumbnail = None
+            with db() as conn:
+                rights_link = conn.execute(
+                    """SELECT source_asset_id, grant_id, grant_version FROM rights_clip_links
+                       WHERE project=? AND clip_file=? AND clip_id=?""",
+                    (project.name, filename, clip_id),
+                ).fetchone()
+            rights_status = "PENDIENTE"
+            if rights_link:
+                with db() as conn:
+                    grant = conn.execute(
+                        "SELECT approval_status, validity_end FROM rights_grants WHERE id=?",
+                        (rights_link["grant_id"],),
+                    ).fetchone()
+                if not grant:
+                    rights_status = "EN REVISIÓN"
+                elif grant["approval_status"] == "ACTIVE":
+                    rights_status = "AUTORIZADO"
+                elif grant["approval_status"] in {"REVOKED", "REJECTED", "SUSPENDED"}:
+                    rights_status = grant["approval_status"]
+                elif grant["approval_status"] == "EXPIRED":
+                    rights_status = "VENCIDO"
+                else:
+                    rights_status = "EN REVISIÓN"
             clips.append({
                 **clip,
                 "clip_id": clip_id,
+                "rights_status": rights_status,
+                "rights_asset_id": rights_link["source_asset_id"] if rights_link else None,
+                "rights_grant_id": rights_link["grant_id"] if rights_link else None,
+                "rights_grant_version": rights_link["grant_version"] if rights_link else None,
                 "video_url": f"/api/media/{quote(project.name, safe='')}/{quote(filename, safe='/')}" if filename else None,
                 "thumbnail_url": f"/api/media/{quote(project.name, safe='')}/{quote(thumbnail, safe='/')}" if thumbnail else None,
             })
@@ -1827,6 +1929,20 @@ def publishing_worker():
             _, _, clip_path = performance_clip_path(row["project"], row["clip_file"])
             if file_digest(clip_path) != row["file_digest"]:
                 raise PublishingError("El archivo cambió después de aprobarse. Revisa la versión antes de publicar.")
+            rights_decision = evaluate_clip_rights(
+                row["project"],
+                row["clip_file"],
+                row["clip_id"],
+                row["platform"],
+                destination_account=row["connection_id"] or "",
+                use_context="PAID_ADVERTISING" if (
+                    row["brand_content_toggle"] or row["brand_organic_toggle"]
+                ) else "AGENCY_CHANNEL",
+            )
+            if rights_decision["result"] != "ALLOWED":
+                raise PublishingError(
+                    f"Publicación bloqueada por derechos: {rights_decision['description']}"
+                )
             credentials, token = publication_context(row)
             start, end = clip.get("start"), clip.get("end")
             duration = (
@@ -1958,6 +2074,46 @@ def save_publishing_job(job_id, **changes):
         )
 
 
+def evaluate_clip_rights(project, clip_file, clip_id, platform,
+                        destination_account="", use_context="AGENCY_CHANNEL"):
+    with db() as conn:
+        has_rights_assets = conn.execute(
+            "SELECT 1 FROM sqlite_master WHERE type='table' AND name='rights_assets'"
+        ).fetchone()
+        asset_count = (
+            conn.execute("SELECT COUNT(*) FROM rights_assets").fetchone()[0]
+            if has_rights_assets else 0
+        )
+        link = conn.execute(
+            """SELECT source_asset_id, grant_id FROM rights_clip_links
+               WHERE project=? AND clip_file=? AND clip_id=?""",
+            (project, clip_file, clip_id),
+        ).fetchone()
+    if asset_count == 0:
+        return {
+            "result": "ALLOWED",
+            "reason_code": None,
+            "description": "Compatibilidad temporal: aún no existen assets registrados.",
+        }
+    if not link:
+        return {
+            "result": "DENIED",
+            "reason_code": "CLIP_NOT_LINKED",
+            "description": "El clip no está vinculado a un asset ni a una autorización.",
+        }
+    policy = RightsPolicyService(DB)
+    decision = policy.evaluate(
+        asset_id=link["source_asset_id"],
+        grant_id=link["grant_id"],
+        platform=platform,
+        action="publish",
+        use_context=use_context,
+        destination_account=destination_account,
+        territory="CO",
+    )
+    return decision
+
+
 @app.post("/api/publishing/publish")
 def publish_approved_clip(body: PublishRequest):
     try:
@@ -1976,6 +2132,27 @@ def publish_approved_clip(body: PublishRequest):
     current_performance_clip(body.project, body.clip_file, body.clip_id)
     _, relative_file, path = performance_clip_path(body.project, body.clip_file)
     digest = file_digest(path)
+
+    rights_context = "PAID_ADVERTISING" if (
+        body.brand_content_toggle or body.brand_organic_toggle
+    ) else "AGENCY_CHANNEL"
+    rights_decisions = {}
+    for platform in body.platforms:
+        connection_id = body.connections.get(platform, "")
+        decision = evaluate_clip_rights(
+            body.project,
+            relative_file.as_posix(),
+            body.clip_id,
+            platform,
+            destination_account=connection_id,
+            use_context=rights_context,
+        )
+        rights_decisions[platform] = decision
+        if decision["result"] != "ALLOWED":
+            raise HTTPException(
+                409,
+                f"Publicación bloqueada: {decision['description']}",
+            )
 
     if set(body.connections) != set(body.platforms):
         raise HTTPException(400, "Confirma una cuenta concreta para cada plataforma seleccionada.")

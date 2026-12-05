@@ -1418,6 +1418,160 @@ document.getElementById("generateButton").addEventListener("click", async () => 
   }
 });
 
+async function rightsJson(url, options) {
+  const response = await fetch(url, options);
+  const data = await response.json();
+  if (!response.ok) throw new Error(data.detail || "No fue posible completar la operación.");
+  return data;
+}
+
+async function loadRights() {
+  try {
+    const [dashboard, creators, holders, grants, audit] = await Promise.all([
+      rightsJson("/api/rights/dashboard"),
+      rightsJson("/api/rights/creators"),
+      rightsJson("/api/rights/holders"),
+      rightsJson("/api/rights/grants"),
+      rightsJson("/api/rights/audit?limit=20"),
+    ]);
+    document.getElementById("rightsDashboard").innerHTML = [
+      ["Creadores", dashboard.creators],
+      ["Activas", dashboard.active_grants],
+      ["Pendientes", dashboard.pending_grants],
+      ["Vencidas", dashboard.expired_grants],
+      ["Revocadas", dashboard.revoked_grants],
+      ["Assets", dashboard.assets],
+    ].map(([label, value]) => `<article class="performance-stat"><span>${escapeHtml(label)}</span><strong>${value}</strong></article>`).join("");
+
+    document.getElementById("rightsCreators").innerHTML = creators.length
+      ? creators.map(item => `<article class="rights-row"><strong>${escapeHtml(item.display_name)}</strong><small>${escapeHtml(item.creator_type)} · ${escapeHtml(item.country || "País no definido")} · ${item.grant_count} autorizaciones</small></article>`).join("")
+      : '<div class="empty-state"><span>◇</span><p>Aún no hay creadores.</p></div>';
+
+    for (const [selectId, items, label] of [
+      ["rightsGrantCreator", creators, "display_name"],
+      ["rightsGrantHolder", holders, "name"],
+    ]) {
+      const select = document.getElementById(selectId);
+      select.innerHTML = `<option value="">Seleccionar ${selectId.includes("Creator") ? "creador" : "titular"}</option>` +
+        items.map(item => `<option value="${item.id}">${escapeHtml(item[label])}</option>`).join("");
+    }
+
+    document.getElementById("rightsGrants").innerHTML = grants.length
+      ? grants.map(item => `<article class="rights-row rights-grant-row" data-grant-id="${item.id}">
+          <strong>${escapeHtml(item.title)}</strong>
+          <small>${escapeHtml(item.creator_name)} · ${escapeHtml(item.holder_name)} · ${escapeHtml(item.approval_status)}</small>
+          <div class="rights-actions">
+            ${item.approval_status === "DRAFT" ? '<button type="button" data-rights-transition="submit">Enviar a revisión</button>' : ""}
+            ${item.approval_status === "PENDING_REVIEW" ? '<button type="button" data-rights-transition="approve">Aprobar</button><button type="button" data-rights-transition="reject">Rechazar</button>' : ""}
+            ${item.approval_status === "ACTIVE" ? '<button type="button" data-rights-transition="suspend">Suspender</button><button type="button" data-rights-transition="revoke">Revocar</button>' : ""}
+          </div>
+        </article>`).join("")
+      : '<div class="empty-state"><span>◇</span><p>Aún no hay autorizaciones.</p></div>';
+
+    document.querySelectorAll("[data-rights-transition]").forEach(button => {
+      button.addEventListener("click", async () => {
+        const row = button.closest("[data-grant-id]");
+        const action = button.dataset.rightsTransition;
+        if ((action === "approve" || action === "revoke" || action === "reject" || action === "suspend")
+            && !window.confirm("Confirma esta acción crítica de derechos.")) return;
+        try {
+          await rightsJson(`/api/rights/grants/${row.dataset.grantId}/${action}`, {
+            method: "POST",
+            headers: {"Content-Type": "application/json"},
+            body: JSON.stringify({approved_by: "Operador local", notes: ""}),
+          });
+          toast("Estado de derechos actualizado.");
+          await loadRights();
+        } catch (error) {
+          toast(error.message);
+        }
+      });
+    });
+
+    document.getElementById("rightsAudit").innerHTML = audit.length
+      ? audit.map(item => `<article class="rights-row"><strong>${escapeHtml(item.event_type)}</strong><small>${escapeHtml(item.created_at)} · ${escapeHtml(item.entity_type)} · ${escapeHtml(item.actor || "")}</small></article>`).join("")
+      : '<div class="empty-state"><span>◇</span><p>Sin eventos de auditoría.</p></div>';
+  } catch (error) {
+    toast(error.message);
+  }
+}
+
+document.getElementById("rightsCreatorForm").addEventListener("submit", async event => {
+  event.preventEvent?.();
+  event.preventDefault();
+  try {
+    await rightsJson("/api/rights/creators", {
+      method: "POST",
+      headers: {"Content-Type": "application/json"},
+      body: JSON.stringify({
+        display_name: document.getElementById("rightsCreatorName").value.trim(),
+        creator_type: document.getElementById("rightsCreatorType").value,
+        country: document.getElementById("rightsCreatorCountry").value.trim(),
+      }),
+    });
+    event.target.reset();
+    toast("Creador registrado.");
+    await loadRights();
+  } catch (error) {
+    toast(error.message);
+  }
+});
+
+document.getElementById("rightsHolderForm").addEventListener("submit", async event => {
+  event.preventDefault();
+  try {
+    await rightsJson("/api/rights/holders", {
+      method: "POST",
+      headers: {"Content-Type": "application/json"},
+      body: JSON.stringify({
+        holder_type: document.getElementById("rightsHolderType").value.trim(),
+        name: document.getElementById("rightsHolderName").value.trim(),
+      }),
+    });
+    event.target.reset();
+    document.getElementById("rightsHolderType").value = "Creador";
+    toast("Titular registrado.");
+    await loadRights();
+  } catch (error) {
+    toast(error.message);
+  }
+});
+
+document.getElementById("rightsGrantForm").addEventListener("submit", async event => {
+  event.preventDefault();
+  try {
+    const platforms = [...document.querySelectorAll('input[name="rightsPlatform"]:checked')].map(item => item.value);
+    const actions = [...document.querySelectorAll('input[name="rightsAction"]:checked')].map(item => item.value);
+    const start = document.getElementById("rightsGrantStart").value;
+    const end = document.getElementById("rightsGrantEnd").value;
+    await rightsJson("/api/rights/grants", {
+      method: "POST",
+      headers: {"Content-Type": "application/json"},
+      body: JSON.stringify({
+        creator_id: document.getElementById("rightsGrantCreator").value,
+        rights_holder_id: document.getElementById("rightsGrantHolder").value,
+        title: document.getElementById("rightsGrantTitle").value.trim(),
+        validity_start: new Date(start).toISOString(),
+        validity_end: end ? new Date(end).toISOString() : null,
+        territory_scope: ["CO", "*"],
+        commercial_use_allowed: document.getElementById("rightsCommercial").checked,
+        monetization_allowed: document.getElementById("rightsMonetization").checked,
+        agency_service_allowed: document.getElementById("rightsAgency").checked,
+        publication_on_agency_accounts_allowed: document.getElementById("rightsAgencyChannel").checked,
+        publication_on_creator_accounts_allowed: true,
+        platforms,
+        actions,
+        asset_ids: [],
+      }),
+    });
+    event.target.reset();
+    toast("Borrador de autorización creado.");
+    await loadRights();
+  } catch (error) {
+    toast(error.message);
+  }
+});
+
 document.querySelectorAll(".nav-item").forEach(button => button.addEventListener("click", () => {
   document.querySelectorAll(".nav-item").forEach(item => item.classList.remove("active"));
   button.classList.add("active");
@@ -1427,6 +1581,7 @@ document.querySelectorAll(".nav-item").forEach(button => button.addEventListener
     library: ["libraryView", "Biblioteca"],
     jobs: ["jobsView", "Trabajos"],
     performance: ["performanceView", "Rendimiento"],
+    rights: ["rightsView", "Rights Manager"],
   };
   const [viewId, title] = names[button.dataset.view];
   document.getElementById(viewId).classList.add("active");
@@ -1437,6 +1592,7 @@ document.querySelectorAll(".nav-item").forEach(button => button.addEventListener
     loadPerformance();
     loadPublishing();
   }
+  if (viewId === "rightsView") loadRights();
 }));
 
 const performanceForm = document.getElementById("performanceForm");

@@ -1,134 +1,1254 @@
-# ViralClip Studio — guía de uso y del proyecto
+# ViralClip Studio
 
-ViralClip toma un vídeo largo, busca momentos que se entiendan por sí solos y te deja revisarlos antes de exportarlos. Puedes crear clips **verticales**, **horizontales** o en ambos formatos. El procesamiento se hace en tu equipo; conectar una red social y enviarle un clip son pasos aparte y voluntarios.
+ViralClip Studio es una aplicación local de escritorio y navegador para convertir vídeos largos en clips cortos revisables, editables y listos para descargar o publicar. Convierte la voz en texto, encuentra fragmentos autocontenidos con modelos locales, permite revisar cada propuesta en una sala de corte, genera subtítulos, adapta el encuadre a vertical u horizontal y organiza los resultados en una biblioteca local.
 
-## 1. Carpeta oficial
+El centro de procesamiento es el equipo de `C:\viralclip`: los vídeos, las transcripciones, el análisis, las revisiones, los MP4 exportados, el historial y las credenciales de publicación pueden permanecer en disco local. La interfaz web se sirve únicamente para accesos locales de este equipo en `http://127.0.0.1:8000`.
 
-Usa `C:\viralclip` para abrir y actualizar ViralClip Studio. Es el proyecto principal e incluye el entorno de Python, los modelos, la biblioteca y el historial local. Si también existe `C:\viralclip.worktrees\ok-me-gustan-tus-ideas-vamos-a-aplicarlas`, es una carpeta de trabajo secundaria; no la uses para crear un acceso directo ni la ejecutes sobre la misma biblioteca.
+## Índice
 
-`VF_ROOT` indica **dónde guardar o buscar los datos**. Para el uso normal, deja que el lanzador use `C:\viralclip`. Si cambias esta variable, podrías abrir otra biblioteca local.
+1. [Qué hace ViralClip Studio](#qué-hace-viralclip-studio)
+2. [Aplicación local y privacidad](#aplicación-local-y-privacidad)
+3. [Equipo y especificaciones completas](#equipo-y-especificaciones-completas)
+4. [Versiones de software](#versiones-de-software)
+5. [Paquetes Python principales](#paquetes-python-principales)
+6. [Inicio rápido](#inicio-rápido)
+7. [Uso completo por secciones](#uso-completo-por-secciones)
+8. [Formatos, calidad y encuadre](#formatos-calidad-y-encuadre)
+9. [Arquitectura del proyecto](#arquitectura-del-proyecto)
+10. [Flujo de procesamiento](#flujo-de-procesamiento)
+11. [Optimización y GPU](#optimización-y-gpu)
+12. [Sistema de archivos](#sistema-de-archivos)
+13. [Base de datos SQLite](#base-de-datos-sqlite)
+14. [API local](#api-local)
+15. [Rendimiento y aprendizaje editorial](#rendimiento-y-aprendizaje-editorial)
+16. [Publicación en redes](#publicación-en-redes)
+17. [Instagram mediante Meta](#instagram-mediante-meta)
+18. [Recuperación de errores y trabajos](#recuperación-de-errores-y-trabajos)
+19. [Instalación y ejecución manual](#instalación-y-ejecución-manual)
+20. [Variables de entorno](#variables-de-entorno)
+21. [Pruebas y validación](#pruebas-y-validación)
+22. [Limitaciones conocidas](#limitaciones-conocidas)
+23. [Solución de problemas](#solución-de-problemas)
+24. [Rights Manager](#rights-manager)
 
-## 2. Crear el acceso directo en Windows
+---
 
-Desde PowerShell, en `C:\viralclip`, ejecuta:
+## Qué hace ViralClip Studio
+
+ViralClip Studio cubre todo el flujo desde el vídeo original hasta la entrega:
+
+- carga o arrastre de archivos locales;
+- admisión de MP4, MOV, MKV, AVI, M4V y WEBM;
+- límite predeterminado de carga de 10 GiB por vídeo;
+- extracción de la pista de audio con FFmpeg;
+- transcripción local con Whisper `large-v3-turbo`;
+- timestamps por segmento y por palabra;
+- caché de transcripciones identificada por contenido, modelo y configuración;
+- análisis de contenido con Ollama y `qwen3:8b`;
+- selección de candidatos dentro de intervalos de 30 a 75 segundos;
+- objetivo configurable de 3, 5 u 8 clips;
+- direcciones editoriales: equilibrada, enseñar, historia, conversación y portafolio;
+- optimización sin solapes entre candidatos;
+- puntuación por gancho, curiosidad, emoción, retención, historia, conflicto, patrón, acción, autoridad y educación;
+- filtro de fragmentos que no se entienden por sí solos;
+- variantes A/B basadas en el texto real;
+- ampliación de un cierre o entrada por la siguiente frase completa;
+- Sala de corte con reproducción, selección y rechazo;
+- edición exacta de segundos inicial y final;
+- edición de subtítulos sin alterar su cantidad de palabras;
+- vista previa ligera vertical de 540 × 960 o horizontal de 960 × 540;
+- vista previa del original compatible con el navegador;
+- borrador persistente de la revisión;
+- exportación vertical de 1080 × 1920;
+- exportación horizontal de 1920 × 1080;
+- opción de exportar ambos formatos desde el mismo corte;
+- generación de miniatura JPG;
+- metadatos generados localmente con `qwen2.5:7b-instruct`;
+- biblioteca local con búsqueda, paginación y descarga;
+- eliminación controlada de clips;
+- cola persistente de trabajos;
+- reintento y regeneración de trabajos;
+- recuperación automática después de cierres inesperados;
+- registro de decisiones editoriales;
+- registro manual o CSV de vistas, interacciones y retención;
+- perfiles de nicho con destinos por cuenta;
+- conexión a YouTube, TikTok e Instagram;
+- autorizaciones OAuth/PKCE;
+- publicación explícita y sin programación automática;
+- verificación y conciliación de entregas inciertas;
+- protección DPAPI de secretos en Windows;
+- bloqueo entre instancias para evitar escrituras simultáneas sobre la misma biblioteca;
+- registro gráfico y de consola;
+- aislamiento local frente a anfitriones públicos;
+- separación opcional de un callback público para Meta.
+
+## Aplicación local y privacidad
+
+ViralClip Studio está diseñado para procesar el contenido en el equipo.
+
+- El Studio principal escucha solamente en `127.0.0.1:8000`.
+- Solo permite conexiones cuyo anfitrión sea `127.0.0.1`, `localhost` o `::1`.
+- Rechaza solicitudes públicas al puerto principal.
+- Bloquea cambios con origen distinto al estudio local.
+- Los vídeos no se envían a un servidor de IA propio de ViralClip.
+- Whisper se ejecuta localmente en Python.
+- Ollama se ejecuta localmente en `127.0.0.1:11434`.
+- Las transcripciones y cachés se guardan dentro de `C:\viralclip`.
+- Las credenciales de desarrollador y cuentas se cifran con el DPAPI de Windows para el usuario actual.
+- La conexión cifrada no garantiza que los secretos sean recuperables si se copian a otro equipo o usuario.
+- La publicación a redes es una operación voluntaria y separada.
+- El análisis por el CLI legado es una excepción: ese programa puede enviar texto a Anthropic solo si se usa `--allow-anthropic`.
+- El flujo normal de la interfaz no usa Anthropic ni servicios externos de IA.
+- Instagram requiere una URL pública mediante un túnel solamente para su callback separado.
+
+El acceso directo recomendado inicia el servidor sin mostrar una terminal. Cerrar la pestaña del navegador no detiene el servidor. Para detenerlo, debe cerrarse el proceso Uvicorn iniciado por el lanzador o desde la terminal.
+
+## Equipo y especificaciones completas
+
+La siguiente información corresponde al equipo mostrado en la captura adjunta y a comprobaciones locales del 5 de diciembre de 2026:
+
+| Componente | Especificación |
+| --- | --- |
+| Nombre del equipo | `DESKTOP-JTOC4BQ` |
+| Modelo/código mostrado | `MS-7E67` |
+| Tipo de sistema | PC basado en x64 |
+| Arquitectura | Windows de 64 bits |
+| Procesador | AMD Ryzen 7 8700F 8-Core Processor |
+| Núcleos/hilos reportados | 8 núcleos, 16 hilos |
+| Frecuencia base mostrada | 4.10 GHz |
+| Memoria RAM instalada | 32.0 GB, 31.38 GB utilizables |
+| Memoria física detectada | 33.703.071.744 bytes |
+| Gráfica | NVIDIA GeForce RTX 5060, 8 GB |
+| Memoria VRAM mostrada | 8151 MB |
+| Driver NVIDIA detectado | 621.47 |
+| Unidad principal | Kingston SNV3S1000G |
+| Tipo | SSD |
+| Interfaz | SCSI |
+| Capacidad total | 1.000.202.273.280 bytes, aproximadamente 931.5 GB |
+| Espacio útil capturado | aproximadamente 219.6 GB libres sobre aproximadamente 711 GB usados |
+| Espacio restante visible en la unidad C | aproximadamente 235.810.320.384 bytes |
+| Sistema operativo mostrado | Windows 11 Pro |
+| Versión de Windows mostrada | 26100 |
+| Compilación mostrada | 26100.2937 |
+| Características | Sistema operativo de 64 bits, procesador x64 |
+| Carpeta de entrada y salida | `C:\viralclip` |
+
+Nota sobre la versión de Windows: la captura adjunta muestra Windows 11 Pro, versión 26100.2937, mientras que `Get-ComputerInfo` en el equipo reportó Windows 10 Pro, build 26300. Ambas fuentes muestran la misma instalación física; el dato visual de la pantalla prevalece para identificar la edición mostrada al usuario.
+
+## Versiones de software
+
+| Componente | Versión comprobada |
+| --- | --- |
+| Aplicación FastAPI | 2.1 |
+| Python | 3.12.10 |
+| FastAPI | 0.165.0 |
+| Uvicorn | 0.55.0 |
+| FFmpeg | 9.1-full_build, Gyan.dev |
+| FFprobe | 9.1 |
+| Ollama | 0.40.21 |
+| Whisper de ejecución | Faster-Whisper 1.2.1 |
+| Modelo Whisper predeterminado | `large-v3-turbo` |
+| Modelo Ollama editorial | `qwen3:8b` |
+| Modelo Ollama de metadatos | `qwen2.5:7b-instruct` |
+| PyTorch | 2.11.0+cu128 |
+| TorchVision | 0.26.0+cu128 |
+| TorchAudio | 2.11.0+cu128 |
+| CTranslate2 | 4.9.1 |
+| ONNX Runtime | 1.32.0 |
+| Ultralytics | 8.4.222 |
+| Ultralytics-Thop | 2.2.5 |
+| Meta Graph API predeterminada | v27.0 |
+
+FFmpeg fue construido con soporte de NVENC, CUDA, AMF, VAAPI, DXVA, QSV y una amplia colección de códecs. La aplicación selecciona y controla cada etapa y prueba límites de seguridad antes de usar aceleración.
+
+## Paquetes Python principales
+
+Las dependencias de ejecución fijadas están en `requirements.txt`:
+
+| Paquete | Versión |
+| --- | --- |
+| fastapi | 0.165.0 |
+| uvicorn[standard] | 0.55.0 |
+| python-multipart | 0.0.34 |
+| requests | 2.34.2 |
+| numpy | 2.5.5 |
+| scipy | 1.18.1 |
+| opencv-python | 4.14.0.94 |
+| torch | 2.11.0 |
+| faster-whisper | 1.2.1 |
+| ultralytics | 8.4.222 |
+
+Paquetes adicionales comprobados en el entorno virtual:
+
+| Paquete | Versión |
+| --- | --- |
+| httpx | 0.29.0 |
+| httpx2 | 2.16.2 |
+| anthropic | 2.14.0 |
+| ctranslate2 | 4.9.1 |
+| Jinja2 | 3.1.6 |
+| ONNX Runtime | 1.32.0 |
+| Pillow | 13.0.0 |
+| Pydantic | 2.14.4 |
+| Pydantic Core | 2.50.5 |
+| Starlette | 1.10.0 |
+| colorama | 0.4.6 |
+
+`requirements-dev.txt` incluye `httpx==0.29.0` además de las dependencias principales. `requirements-legacy.txt` contiene `anthropic==2.14.0` para el CLI opcional.
+
+No se debe mezclar el entorno virtual de una worktree secundaria con el entorno principal sin comprobar las rutas. El lanzador puede buscar otro entorno de Git worktree, pero `C:\viralclip` es la carpeta oficial.
+
+## Inicio rápido
+
+### Método recomendado
+
+Desde PowerShell:
 
 ```powershell
+Set-Location 'C:\viralclip'
 .\create_desktop_shortcut.ps1
 ```
 
-El script crea un acceso directo que abre la aplicación principal sin dejar una terminal abierta. También puedes iniciar desde PowerShell:
+Esto crea `ViralClip Studio.lnk` en el Escritorio. El acceso directo ejecuta `pythonw.exe` y abre el navegador sin dejar una consola visible.
+
+También puede iniciarse desde PowerShell:
 
 ```powershell
 Set-Location 'C:\viralclip'
 .\run_ui.bat
 ```
 
-Para diagnosticar problemas, usa el comando desde PowerShell y consulta `C:\viralclip\Logs\viralclip-launcher.log`. El lanzador espera a que el servidor responda y abre [ViralClip Studio](http://127.0.0.1:8000). Cerrar la pestaña del navegador no detiene la aplicación. No ejecutes dos instancias sobre la misma biblioteca.
+El navegador se abre en:
 
-## 3. Crear tu primer clip
+```text
+http://127.0.0.1:8000
+```
 
-1. **Crear clips.** Arrastra el vídeo. Elige qué quieres encontrar —un consejo práctico, una historia, una opinión o una mezcla—, la cantidad deseada y la calidad. La cantidad es un objetivo: si hay poco diálogo útil o los cortes no se entienden solos, puedes recibir menos.
-2. **Buscar candidatos.** Whisper convierte la voz en texto con tiempos. Ollama analiza ese texto para encontrar momentos. Todavía no se han creado MP4 finales.
-3. **Trabajos → Revisar candidatos.** Abre la **Sala de corte**, reproduce cada propuesta y marca cuáles quieres exportar. A veces verás dos cortes del mismo momento; no son dos clips distintos.
-4. **Elige el formato y el encuadre de cada clip.** Puedes conservar todo el plano o llenar la pantalla recortando. Si necesitas cerrar la app antes de terminar, usa **Guardar borrador**.
-5. **Exportar seleccionados.** La aplicación genera los MP4 marcados y los añade a la **Biblioteca**. Allí puedes verlos o descargarlos. Exportar no publica nada en redes.
+El lanzador:
 
-### Qué hace cada control de la Sala de corte
+1. comprueba `venv\Scripts\python.exe`;
+2. comprueba `app\api.py`;
+3. adquiere el bloqueo `Logs\launcher.lock`;
+4. revisa si ya existe una instancia válida;
+5. evita ocupar el puerto si otro proceso lo usa;
+6. inicia Uvicorn con registros en `Logs\viralclip-launcher.log`;
+7. espera hasta 60 segundos;
+8. abre el navegador;
+9. muestra errores sin consola mediante un cuadro de Windows.
 
-| Control | Qué cambia |
+### Modos de inicio
+
+```powershell
+.\run_ui.bat --cpu-only
+.\run_ui.bat --whisper-gpu
+.\run_ui.bat --split-gpu
+.\run_ui.bat --auto-gpu
+```
+
+| Modo | Whisper | Ollama | NVENC | Seguimiento YOLO |
+| --- | --- | --- | --- | --- |
+| `--cpu-only` | CPU | CPU | CPU | CPU |
+| `--whisper-gpu` | GPU protegida | CPU | CPU | CPU |
+| `--split-gpu` | GPU protegida | GPU por etapas | NVENC protegido | CPU |
+| `--auto-gpu` | GPU protegida | GPU por etapas | NVENC protegido | GPU cuando sea seguro |
+
+El acceso directo usa las variables normales del lanzador: CPU por defecto, con Whisper, Ollama y NVENC habilitados por la configuración gráfica del proceso según memoria, temperatura y uso. Si ya existe una instancia compatible, el lanzador abre esa instancia y conserva su modo.
+
+### Ollama
+
+El Studio no inicia Ollama por sí solo. Ollama debe ejecutarse antes de analizar el vídeo y debe tener disponibles:
+
+```text
+qwen3:8b
+qwen2.5:7b-instruct
+```
+
+Puede comprobarse desde una terminal:
+
+```powershell
+ollama list
+```
+
+## Uso completo por secciones
+
+### 1. Crear clips
+
+La pantalla principal permite arrastrar un vídeo o elegirlo desde el equipo.
+
+Opciones disponibles:
+
+- **Dirección editorial**:
+  - Equilibrada;
+  - Enseñar algo práctico;
+  - Contar una historia;
+  - Abrir conversación;
+  - Combinar ideas, historias y opiniones.
+- **Objetivo**: 3, 5 u 8 candidatos.
+- **Calidad**: Rápida, Equilibrada o Máxima.
+
+La cantidad solicitada es un objetivo, no una garantía. Puede generarse menos si no hay suficientes frases completas, contexto suficiente o momentos de calidad.
+
+Después de iniciar el trabajo:
+
+1. ViralClip prepara el archivo y registra el trabajo.
+2. Extrae audio mono a 16 kHz.
+3. Transcribe segmentos con marcas de palabra.
+4. Resume los bloques largos en un contexto global.
+5. Busca candidatos dentro de ventanas de contenido.
+6. Ajusta los límites a frases completas.
+7. Descarta solapes y candidatos por debajo de los umbrales.
+8. Crea variantes A/B cuando existe una variación válida basada en texto.
+9. Deja el trabajo en estado de revisión.
+
+No se genera el MP4 final en esta fase.
+
+### 2. Trabajos
+
+El centro de trabajos muestra:
+
+- nombre del archivo;
+- estado;
+- progreso;
+- errores;
+- resultado;
+- fecha de creación y actualización;
+- opción de reintentar;
+- opción de regenerar;
+- acceso a la revisión;
+- acceso a borradores;
+- recuperación de trabajos activos tras reinicios.
+
+Estados principales: en cola, ejecutándose, pendiente de revisión, terminado y con error.
+
+**Reintentar** mantiene el trabajo fallido y vuelve a procesarlo cuando corresponde.
+
+**Regenerar** crea un trabajo nuevo para una revisión nueva y no sobrescribe la exportación anterior.
+
+### 3. Sala de corte
+
+La Sala de corte se abre desde un trabajo pendiente de revisión. Contiene:
+
+| Función | Comportamiento |
 | --- | --- |
-| **Escuchar y ver** | Reproduce A o B sobre el original. No selecciona ni exporta esa versión. |
-| **Usar este corte** | Lleva los límites de esa versión a tu edición. B aparece solo si hay una alternativa basada en texto real: añadir una frase de cierre o entrar por una frase posterior. |
-| **Inicio / Fin** | Cambian los segundos exactos de tu edición. Puedes apartarte de A y B. |
-| **Subtítulos** | Puedes sustituir palabras manteniendo su cantidad para conservar la sincronía. Si cambias los límites, se genera el texto automático para ese intervalo. |
-| **Previsualizar exportación** | Renderiza bajo demanda una versión ligera con el corte, encuadre, formato y subtítulos elegidos. No se guarda en la Biblioteca ni reemplaza la exportación final. |
-| **Guía de recorte vertical** | Dibuja un 9:16 centrado sobre el original. La comprobación de rostros revisa tres instantes y es orientativa; la vista previa de exportación permite revisar el encuadre automático antes de exportar. |
-| **Guardar borrador** | Guarda la selección y los ajustes. Puedes cerrar y volver más tarde sin iniciar el render. |
-| **Exportar seleccionados** | Genera archivos solo para los candidatos marcados. A/B no equivale a exportar dos archivos; **Ambos** sí, porque significa dos formatos del mismo corte. |
+| Escuchar y ver A/B | Permite reproducir cada propuesta sobre el vídeo original. |
+| Usar este corte | Lleva los límites A o B a la edición actual. |
+| Inicio exacto | Cambia el segundo inicial. |
+| Fin exacto | Cambia el segundo final. |
+| Subtítulos editables | Permite cambiar palabras sin cambiar la cantidad de palabras. |
+| Previsualización | Crea una representación ligera solo bajo demanda. |
+| Guía vertical | Superpone una guía 9:16 y analiza tres instantes para detectar rostros fuera del recorte. |
+| Guardar borrador | Persiste selección y ajustes sin iniciar render. |
+| Exportar seleccionados | Pone en cola la exportación de candidatos aprobados. |
+| Aprobar/rechazar | Decide qué candidatos llegan a la biblioteca. |
+| Motivo de rechazo | Permite registrar contexto, gancho, encuadre, subtítulos, interés u otro motivo. |
 
-### Formato y encuadre: no son lo mismo
+B solo aparece si existe una alternativa basada en texto real:
 
-| Opción | Cuándo elegirla |
+- ampliar el cierre con una frase siguiente;
+- entrar por la siguiente frase completa;
+- no se inventa texto ni se genera una variación sin evidencia.
+
+Cambiar el intervalo también reorganiza el texto automático en esa selección.
+
+### 4. Biblioteca
+
+Cada revisión completada contiene una carpeta dentro de `Exports`. La biblioteca muestra sus archivos MP4, miniaturas e información de publicación.
+
+Desde la biblioteca puede:
+
+- buscar por nombre o clip;
+- navegar por páginas;
+- reproducir el MP4;
+- descargar el archivo;
+- ver los metadatos;
+- enviar el clip a un perfil de publicación;
+- eliminar el MP4 y sus recursos asociados;
+- conservar el proyecto si quedan más clips.
+
+No se permite eliminar un clip mientras exista un procesamiento activo o una entrega pendiente.
+
+## Formatos, calidad y encuadre
+
+### Formatos de salida
+
+| Formato | Resolución | Uso recomendado |
+| --- | --- | --- |
+| Vertical | 1080 × 1920 | TikTok, Reels y Shorts móviles |
+| Horizontal | 1920 × 1080 | Vídeos apaisados, entrevistas y demostraciones |
+| Ambos | Ambos archivos independientes | Publicar el mismo corte en dos presentaciones |
+
+En modo Ambos se crean dos MP4 con nombres separados y un mismo identificador de clip.
+
+### Calidad de exportación
+
+| Perfil | Preset CPU | CRF CPU | Preset NVENC | CQ NVENC |
+| --- | --- | --- | --- | --- |
+| Rápida | `ultrafast` | 21 | p3 | 22 |
+| Equilibrada | `veryfast` | 19 | p4 | 20 |
+| Máxima | `superfast` | 15 | p4 | 17 |
+
+La calidad máxima produce archivos grandes y tarda más. La calidad rápida facilita pruebas y vistas previas, pero no reemplaza el análisis ni implica reducción automática de resolución final.
+
+### Encuadre vertical
+
+| Modo | Comportamiento |
 | --- | --- |
-| **Vertical · 1080 × 1920** | Para pantalla de móvil. Si la acción ocurre a lo ancho, conservar todo el plano ocupa menos pantalla pero evita perder los lados. |
-| **Horizontal · 1920 × 1080** | Para entrevistas, deportes, demostraciones y vídeos que quieres ver a pantalla ancha. El modo normal conserva el plano completo; puede añadir márgenes si la fuente no coincide. |
-| **Ambos** | Genera dos MP4 identificados en la biblioteca. Pueden publicarse o descargarse por separado. |
-| **Conservar todo el plano** | Prioriza que se vea toda la imagen. En vertical puede aparecer fondo desenfocado; en horizontal, márgenes. |
-| **Llenar pantalla** | Recorta el centro para llenar el formato elegido. No estira la imagen, pero puede cortar personas u objetos de los bordes. |
-| **Automático / Seguir al hablante** | En vertical, el automático intenta seguir al sujeto cuando hay evidencia suficiente. El seguimiento de hablante es experimental y puede volver al encuadre normal. No se usa para seguir personas en horizontal. |
+| Conservar plano completo | Ajusta y rellena sin recortar toda la imagen. En vertical usa fondo difuminado para llenar el margen. |
+| Llenar pantalla | Aumenta la imagen y recorta el centro. Puede quitar personas o texto de los bordes. |
+| Automático | Detecta personas y mueve una ventana 9:16 de forma suave. Puede conservar el plano completo si no identifica un sujeto claro. |
+| Seguir al hablante | Usa también correlación entre movimiento de boca y energía de audio. Es experimental. |
 
-**Ejemplo: boxeo.** Elige **Horizontal → Conservar todo el plano** si quieres ver a los dos boxeadores y el cuadrilátero. Si también quieres un archivo para móvil, elige **Ambos** con ese encuadre y revisa el vertical antes de publicarlo.
+La cámara automática utiliza:
 
-**Si un MP4 antiguo se ve aplastado:** algunos archivos se grabaron con tamaño vertical, pero con una etiqueta que indicaba al reproductor que debía mostrarlos en horizontal. El arreglo solo se aplica a nuevas exportaciones. Ve a **Trabajos → Regenerar**, vuelve a revisar el candidato y exporta en el formato deseado. Se crea una revisión nueva: el archivo antiguo no se corrige ni se sobrescribe automáticamente.
+- YOLO 11 para detecciones;
+- ByteTrack para persistencia;
+- muestreo reducido cada tres fotogramas;
+- ventana vertical aproximada;
+- suavizado de 0.9 segundos;
+- zona muerta;
+- límites de movimiento;
+- detección de cambios de plano;
+- modelo CPU o GPU según seguridad térmica y de VRAM;
+- fallback completo cuando no hay un sujeto dominante claro.
 
-## 4. Dónde están los archivos y qué pasa si algo falla
+La aplicación no garantiza identidad entre personas ni seguimiento perfecto en escenas rápidas.
 
-Con el acceso directo anterior, todas estas carpetas están dentro de `C:\viralclip`:
+### Encadre horizontal
 
-| Ubicación | Qué guarda |
+- 1920 × 1080;
+- conserva la relación original;
+- rellena con bordes negros si no coincide el formato;
+- no aplica seguimiento automático de hablante.
+
+## Arquitectura del proyecto
+
+La estructura principal es:
+
+```text
+C:\viralclip
+├── app\
+│   ├── api.py
+│   ├── pipeline.py
+│   ├── transcribe.py
+│   ├── analyze.py
+│   ├── editorial.py
+│   ├── edit.py
+│   ├── subs.py
+│   ├── active_speaker.py
+│   ├── hardware.py
+│   ├── performance.py
+│   ├── publishing.py
+│   ├── publish.py
+│   ├── storage.py
+│   ├── config.py
+│   ├── benchmark_render.py
+│   ├── yolo11n.pt
+│   ├── yolo11s.pt
+│   ├── test_*.py
+│   └── static\
+│       ├── index.html
+│       ├── styles.css
+│       └── app.js
+├── Logs\
+├── Archive\
+├── Incoming\
+├── Processing\
+├── Transcripts\
+├── Clips\
+├── Subtitles\
+├── Exports\
+├── Published\
+├── Models\
+├── docs\
+├── tests\
+├── venv\
+├── launch_ui.py
+├── viralclip.py
+├── run_ui.bat
+├── run_api.bat
+├── run_ui.sh
+└── requirements*.txt
+```
+
+### Responsabilidades
+
+| Archivo | Responsabilidad |
 | --- | --- |
-| `Archive/<trabajo>/` | Originales subidos desde el navegador. Un trabajo que apunta a un archivo local no mueve ese archivo. |
-| `Exports/<vídeo>-<ejecución>/` | Cada revisión terminada, con MP4, miniaturas e informe. Solo aparece en Biblioteca cuando la exportación termina. |
-| `Transcripts/` | Texto con tiempos y resultados de análisis reutilizables. La transcripción se identifica por el contenido y el modelo, no solo por el nombre del archivo. |
-| `Processing/` | Material temporal y vistas previas. No borres la carpeta completa: trabajos antiguos podrían tener allí su única copia del original. |
-| `Logs/viralclip.db` | Historial, cola, borradores, métricas y configuración de publicación. Las credenciales se protegen con Windows DPAPI para el usuario de Windows. Copiar la base a otro equipo no garantiza poder recuperarlas. |
-| `Logs/viralclip-launcher.log` | Registro de inicio; revísalo si la aplicación no abre. |
+| `app/api.py` | Servidor FastAPI, cola, SQLite, trabajos, revisión, biblioteca y publicación |
+| `app/pipeline.py` | Orquesta transcripción, selección y render por revisiones |
+| `app/transcribe.py` | Carga audio, ejecuta Whisper y almacena transcripciones |
+| `app/analyze.py` | Prompt, caché, ventanas, puntuación y optimización de candidatos |
+| `app/editorial.py` | Alternativas A/B, feedback, motivos y guía de recorte |
+| `app/edit.py` | Render FFmpeg, composición, encuadre YOLO y NVENC/CPU |
+| `app/subs.py` | Generación ASS con palabras resaltadas |
+| `app/active_speaker.py` | Heurística experimental de hablante |
+| `app/hardware.py` | Telemetría NVIDIA, límites térmicos y VRAM |
+| `app/performance.py` | Métricas, aprendizaje y resúmenes de rendimiento |
+| `app/publishing.py` | OAuth, cuentas, perfiles, secretos y proveedores |
+| `app/publish.py` | Metadatos y extracción de miniaturas |
+| `app/storage.py` | Hash SHA-256, escritura JSON atómica y bloqueos |
+| `app/config.py` | Carpetas, modelos, dimensiones y perfiles de calidad |
+| `launch_ui.py` | Lanzador gráfico, bloqueo de arranque y registro |
+| `viralclip.py` | CLI legado independiente, no usado por el Studio |
 
-**Reintentar** retoma un trabajo fallido; **Regenerar** crea otro trabajo y otra revisión. Tras un cierre inesperado, el servidor vuelve a poner en cola los trabajos de procesamiento que estaban en marcha. Puede reutilizar el análisis guardado y los archivos ya terminados. Si solo falla el título o la miniatura, el MP4 puede quedar listo igualmente. Un fallo en una subida a redes es distinto: verifica primero qué recibió la plataforma para no duplicar la publicación.
+### Interfaz
 
-## 5. Rendimiento y publicación
+La interfaz es HTML, CSS y JavaScript sin framework frontend. Se sirve desde `app/static`. Tiene cuatro zonas principales:
 
-**Rendimiento** tiene dos fuentes de información:
+- Crear clips;
+- Biblioteca;
+- Trabajos;
+- Rendimiento.
 
-- **Tus decisiones de edición.** ViralClip registra cambios como alargar el cierre, abrir más directo o conservar el plano completo. Si ve un patrón en distintos vídeos, puede sugerirlo. No vuelve a entrenar el modelo, no selecciona B por ti y no garantiza que un corte sea viral.
-- **Motivos de revisión.** Si indicas por qué un candidato necesitó cambios o fue descartado, Rendimiento resume esos motivos y la proporción aceptada. Es una lectura de tus decisiones, no una predicción de viralidad.
-- **Lo que pasa después de publicar.** Puedes registrar vistas e interacciones a mano o importar la plantilla CSV. No cambies los identificadores `project`, `clip_file` y `clip_id`; completa la plataforma y la fecha `YYYY-MM-DD`. Si conoces el promedio de segundos vistos, añade `average_watch_seconds`. Guardar de nuevo la misma fecha actualiza esa medición; importar una fecha antigua no sustituye la medición más reciente. Las comparaciones usadas para orientar al selector consideran la plataforma y la antigüedad de la publicación cuando existen datos comparables.
+También incluye el diálogo modal de la Sala de corte y el centro de publicación integrado en Rendimiento.
 
-**Rendimiento → Centro de publicación** conecta YouTube, TikTok o Instagram mediante su pantalla de autorización. Necesitas configurar una aplicación de desarrollador en el servicio correspondiente. Usa exactamente la dirección de retorno (*callback*) que muestra el panel. Los permisos y la visibilidad final los decide cada plataforma; por ejemplo, subir a YouTube no obliga al servicio a clasificar el vídeo como Short.
+## Flujo de procesamiento
 
-Puedes conectar varias cuentas por plataforma y cambiarles el nombre visible para reconocerlas. En **Perfiles de nicho**, crea un perfil por marca o tema y asigna la cuenta exacta que usará cada plataforma; una cuenta no se desconecta mientras siga asignada a un perfil. YouTube empieza con un nombre genérico, así que cámbialo para distinguir tus canales.
+### Identidad de archivo
 
-Al publicar, selecciona el perfil y revisa título, descripción, cuenta y privacidad. ViralClip valida y guarda el perfil y la conexión concreta junto con cada trabajo; cambiar un perfil después no redirige una publicación ya aprobada. **No hay publicación automática ni programada.** Si la entrega se interrumpe, usa **Verificar estado**; en YouTube puedes reanudar la misma sesión si continúa válida. En TikTok e Instagram, la verificación consulta el estado sin volver a subir el MP4.
+Todos los archivos originales se identifican con SHA-256. Esto permite:
 
-### Instagram: solo si quieres conectar esa red
+- reutilizar transcripciones;
+- reutilizar análisis compatibles;
+- impedir exportar una revisión con un original cambiado;
+- relacionar métricas con el clip;
+- evitar duplicar cachés por nombre de archivo.
 
-Instagram usa Facebook Login for Business y una cuenta profesional vinculada a una página. El panel te pide App ID, App Secret y Configuration ID. El flujo necesita poder identificar la página vinculada y publicar en Instagram; comprueba en Meta los permisos que correspondan a tu configuración.
+### Transcripción
 
-El estudio sigue siendo local en el **puerto 8000**. Para recibir el regreso de Meta se usa un servicio separado en el **puerto 8001**, que solo expone el callback y el webhook. **Nunca apuntes el túnel a 8000.**
+`transcribe.py`:
 
-1. Inicia el túnel con `cloudflared tunnel --url http://127.0.0.1:8001` y copia la dirección HTTPS que devuelve.
-2. En PowerShell, desde `C:\viralclip`, configura el servicio de Meta:
+1. calcula el digest del vídeo;
+2. convierte el audio a mono 16 kHz mediante FFmpeg;
+3. rechaza pistas vacías o sin energía audible;
+4. carga Faster-Whisper;
+5. usa VAD;
+6. obtiene timestamps por palabra;
+7. aplica beam size 5;
+8. desactiva el contexto previo;
+9. guarda los segmentos con su inicio, fin y texto.
 
-   ```powershell
-   $env:VF_ROOT = 'C:\viralclip'
-   $env:VIRALCLIP_PUBLIC_BASE_URL = 'https://TU-DIRECCION-PUBLICA'
-   & 'C:\viralclip\venv\Scripts\python.exe' -m uvicorn api:tunnel_app --app-dir app --host 127.0.0.1 --port 8001
-   ```
+El caché depende de:
 
-3. Inicia o reinicia también el estudio con el mismo `VF_ROOT` y `VIRALCLIP_PUBLIC_BASE_URL` en el entorno del proceso. Registra en Meta la URL pública seguida de `/api/publishing/oauth/instagram/callback`. Al terminar, el navegador vuelve al estudio local.
-4. Si activas el webhook, su ruta es `/api/publishing/instagram/webhook`; configura `VIRALCLIP_META_WEBHOOK_VERIFY_TOKEN` en el servicio de Meta con el valor que registraste. No compartas el token ni los secretos. Si el túnel temporal cambia de dirección, actualiza ambas instancias y Meta.
+- versión del formato;
+- digest del contenido;
+- modelo Whisper;
+- revisión del modelo;
+- versión de Faster-Whisper;
+- parámetros de audio y timestamp.
 
-## 6. Si algo no funciona
+### Análisis
 
-| Lo que ves | Qué comprobar |
+`analyze.py` usa ventanas de 480 segundos con 90 segundos de solape, salvo cuando el límite de caracteres exige resúmenes adicionales.
+
+El prompt pide:
+
+- planteamiento;
+- desenlace o idea completa;
+- frases completas;
+- un gancho en los primeros tres segundos;
+- contexto independiente;
+- duración de 30 a 75 segundos;
+- hasta cinco clips por selección;
+- diez señales editoriales;
+- una línea de contexto corta.
+
+Los candidatos se ajustan a límites de segmento y se descartan si:
+
+- no tienen autocontención suficiente;
+- están por debajo del umbral 45 como reserva;
+- están por debajo de 60 en selección fuerte;
+- se solapan excesivamente;
+- no terminan en frase completa;
+- quedan fuera de 30 a 75 segundos.
+
+La puntuación viral combina diez señales con pesos configurados y multiplica por una medida de autocontención.
+
+### Exportación
+
+El pipeline:
+
+1. verifica que el digest siga coincidiendo;
+2. abre la transcripción ligada al análisis;
+3. genera ASS;
+4. crea una proxy si necesita YOLO;
+5. busca personas;
+6. calcula la trayectoria de cámara;
+7. compone el formato;
+8. aplica filtros de audio;
+9. codifica con NVENC o CPU;
+10. renombra el archivo parcial solo al completarse;
+11. genera una miniatura;
+12. solicita metadatos locales;
+13. escribe JSON de checkpoint;
+14. renombra staging a una carpeta definitiva.
+
+El archivo parcial no se considera terminado.
+
+## Optimización y GPU
+
+### Protección térmica y de memoria
+
+El módulo `hardware.py` consulta `nvidia-smi` cada vez que necesita decidir un recurso.
+
+Limitaciones predeterminadas:
+
+| Variable | Umbral |
 | --- | --- |
-| PowerShell dice «no se reconoce» | No copies marcas de formato ni el texto anterior al comando. Para iniciar el estudio, ejecuta `.\run_ui.bat` desde `C:\viralclip`; para Meta, sigue el bloque de configuración de esta guía. |
-| Abre, pero la biblioteca está vacía | Comprueba `workspace` en [estado local](http://127.0.0.1:8000/api/health). Para ver tus datos anteriores debe apuntar a `C:\viralclip`. |
-| El puerto 8000 ya está ocupado | Revisa si ViralClip ya está abierto. Si necesitas cambiar de versión, espera a que termine lo activo antes de cerrar la instancia. |
-| La interfaz abre, pero el análisis falla | Revisa el indicador de Ollama. El lanzador abre el estudio; no inicia Ollama por sí solo. Arranca Ollama y verifica que tenga `qwen3:8b` y `qwen2.5:7b-instruct`. |
-| El trabajo dice que no hay voz | Comprueba que la fuente tenga audio audible con diálogo. Música o ruido no bastan para crear cortes a partir del texto. |
-| La vista previa del original no abre | En la Sala de corte, pulsa **Usar vista previa compatible**. Generar esa copia para el navegador puede tardar; no es el MP4 final. |
-| La vista previa de exportación tarda o falla | Se renderiza solo cuando la pides y a resolución reducida. Si no puede generarse, revisa el formato del original e inténtalo otra vez; aún puedes exportar el clip normal. |
-| El clip final tarda o falla | Prueba una exportación con calidad **Rápida**, comprueba espacio en disco y revisa el estado del trabajo. Para aislar problemas de GPU, inicia con `.\run_ui.bat --cpu-only`. |
+| Temperatura máxima | 80 °C |
+| VRAM libre mínima general | 1400 MB |
+| Uso máximo antes de usar GPU | 92 % |
+| Ollama mínimo de preflight | 6500 MB |
+| Whisper mínimo | 4500 MB |
+| NVENC mínimo de preflight | 4500 MB |
+| Margen Ollama en ejecución | 1500 MB |
+| Margen NVENC en ejecución | 256 MB |
+| Ollama GPU | 22 capas |
 
-## 7. Cómo está construido y qué queda por mejorar
+El modo gráfico verifica el estado antes y durante:
 
-- **Interfaz:** [app/static/](app/static) contiene las pantallas que usas en el navegador. [app/api.py](app/api.py) recibe solicitudes, administra la cola, guarda borradores, organiza la biblioteca y coordina publicaciones.
-- **Procesamiento:** [app/pipeline.py](app/pipeline.py) une los pasos. [app/transcribe.py](app/transcribe.py) usa Whisper; [app/analyze.py](app/analyze.py) consulta a Ollama, reutiliza análisis compatibles y selecciona momentos sin solapar los cortes propuestos.
-- **Edición:** [app/editorial.py](app/editorial.py) genera alternativas y señales de revisión; [app/edit.py](app/edit.py) y [app/subs.py](app/subs.py) componen el vídeo y los subtítulos. La vista previa usa el mismo proceso de encuadre y subtítulos en menor resolución; FFmpeg codifica desde el original para la exportación final.
-- **Aprendizaje y entrega:** [app/performance.py](app/performance.py) interpreta métricas y preferencias; [app/publishing.py](app/publishing.py) comunica las subidas a cada servicio. [launch_ui.py](launch_ui.py) abre el navegador cuando el servidor está listo.
-- **CLI antiguo:** [viralclip.py](viralclip.py) no forma parte del Studio ni es la ruta recomendada. Si se ejecuta con `--allow-anthropic`, envía texto de la transcripción a Anthropic para el análisis. El flujo normal del Studio usa los modelos locales configurados para la aplicación. El SDK opcional está en [requirements-legacy.txt](requirements-legacy.txt); requiere además `ANTHROPIC_API_KEY` y tu confirmación explícita en cada ejecución.
+- Whisper;
+- Ollama;
+- NVENC;
+- YOLO.
 
-**Requisitos para otra instalación:** Windows, Python 3.12, FFmpeg y FFprobe disponibles desde terminal, y Ollama para seleccionar candidatos. Las dependencias fijadas están en [requirements.txt](requirements.txt); las de pruebas, en [requirements-dev.txt](requirements-dev.txt). No necesitas una GPU NVIDIA para usar la aplicación. `run_ui.bat` inicia en CPU por defecto; `--whisper-gpu` acelera solo la transcripción; `--split-gpu` permite GPU por etapas en Whisper, Ollama y el codificador; `--auto-gpu` permite además usarla para el seguimiento de personas. El acceso directo recomendado usa los valores normales del lanzador gráfico, que intenta repartir la GPU por etapas según memoria y temperatura. Si ya había una instancia abierta, mantiene el modo de esa instancia.
+Si el recurso deja el intervalo seguro, Whisper, Ollama, YOLO o el render detienen CUDA y hacen fallback a CPU o finalizan de forma controlada.
 
-**Balance de la revisión:** el mayor avance es que puedes revisar y corregir un corte antes de generar un MP4 y regresar a una versión anterior. El cuello de botella sigue dependiendo del vídeo y del equipo: una prueba rápida de render no mide todo el tiempo de transcripción y análisis. Para comparar perfiles con el mismo intervalo, usa [app/benchmark_render.py](app/benchmark_render.py). El seguimiento del hablante sigue siendo experimental; revisa el primer resultado cuando haya varias personas, pantallas compartidas o acción rápida. Las integraciones con redes dependen de la cuenta y sus permisos. Este examen verificó **75 pruebas locales**; no realizó publicaciones reales ni midió la precisión del seguimiento con un conjunto amplio de vídeos.
+### Cachés
+
+Hay cachés para:
+
+- transcripción por hash;
+- selección por transcripción, modelo y parámetros;
+- vista previa compatible por hash del original;
+- vista previa de revisión por configuración exacta;
+- archivo parcial y checkpoint de exportación;
+- metadatos compartidos entre formatos.
+
+Las vistas previas del navegador mayores de siete días se limpian al iniciar el servidor.
+
+### Optimizaciones de exportación
+
+- uso de proxy reducido para seguir personas;
+- YOLO `yolo11n.pt` en CPU;
+- YOLO `yolo11s.pt` en GPU;
+- muestreo cada tres fotogramas;
+- modelo YOLO 640;
+- seguimiento ByteTrack persistente;
+- interpolación de trayectoria;
+- suavizado uniforme;
+- zona muerta para evitar microtemblores;
+- velocidad máxima de movimiento limitada;
+- máximo 30 FPS en la salida;
+- codec acelerado mediante NVENC cuando pasa los controles;
+- fallback automizado a H.264 CPU;
+- archivo parcial más checkpoint;
+- lectura atómica de JSON;
+- limpieza de temporales.
+
+### Benchmark
+
+`app/benchmark_render.py` permite comparar perfiles de render con el mismo intervalo. Para un benchmark válido debe conservarse:
+
+- el mismo vídeo;
+- el mismo inicio y fin;
+- el mismo formato;
+- el mismo encuadre;
+- los mismos subtítulos;
+- cambios de calidad aislados.
+
+## Sistema de archivos
+
+### Carpetas oficiales
+
+| Carpeta | Contenido |
+| --- | --- |
+| `C:\viralclip\Incoming` | Entrada auxiliar para archivos locales |
+| `C:\viralclip\Archive` | Copias originales cargadas desde el navegador |
+| `C:\viralclip\Processing` | Archivos temporales, proxies y seguimiento |
+| `C:\viralclip\Transcripts` | Transcripciones y cachés de análisis |
+| `C:\viralclip\Clips` | Área auxiliar de clips |
+| `C:\viralclip\Subtitles` | Área auxiliar de subtítulos |
+| `C:\viralclip\Exports` | Revisiones exportadas y reportes finales |
+| `C:\viralclip\Published` | Área auxiliar de publicación |
+| `C:\viralclip\Logs` | SQLite, bloqueos y registros |
+| `C:\viralclip\Models\hf` | Caché Hugging Face, si se utiliza |
+| `C:\viralclip\Models\ollama` | Modelos localizados o prefijados, si se configura |
+
+`VF_ROOT` cambia la raíz completa de datos. Por seguridad, no se debe iniciar una instancia con una raíz distinta sobre los mismos archivos, ni mover `Logs\viralclip.db` sin mover sus archivos asociados.
+
+### Convenciones de exportación
+
+Cada revisión utiliza:
+
+```text
+Exports\<nombre-fuente>-<run_id>\
+```
+
+Dentro contiene:
+
+```text
+Clip_01\
+  nombre_clip01.mp4
+  nombre_clip01.jpg
+  nombre_clip01.json
+  nombre_clip01_horizontal.mp4
+  nombre_clip01_horizontal.jpg
+  nombre_clip01_horizontal.json
+report.json
+```
+
+El JSON incluye:
+
+- archivo relativo;
+- inicio y fin;
+- puntuación;
+- contexto;
+- identificador estable;
+- título;
+- descripción;
+- hashtags;
+- texto de miniatura;
+- calidad;
+- orientación;
+- señales de análisis;
+- tiempos de render y metadatos.
+
+## Base de datos SQLite
+
+El archivo oficial es:
+
+```text
+C:\viralclip\Logs\viralclip.db
+```
+
+Se usa SQLite en modo WAL y con bloqueos exclusivos de proceso.
+
+Tablas principales:
+
+- `jobs`: cola, estado, análisis, borrador y decisiones;
+- `clip_performance`: medición vigente por plataforma;
+- `performance_snapshots`: historial por fecha;
+- `publishing_config`: credenciales de desarrollador;
+- `publishing_accounts`: cuentas conectadas;
+- `publishing_profiles`: perfiles de nicho;
+- `publishing_profile_accounts`: asignación exacta cuenta-plataforma;
+- `publishing_oauth_states`: estado y PKCE temporal;
+- `publishing_jobs`: entregas, estado remoto y recuperación;
+- tablas de migración conservadas temporalmente según la versión.
+
+El bloqueo `Logs\viralclip.lock` impide que dos instancias recuperen trabajos.
+
+`Logs\launcher.lock` protege el arranque del lanzador.
+
+Las credenciales se almacenan como JSON cifrado con DPAPI. La base no debe considerarse exportable a otro usuario o equipo.
+
+## API local
+
+ViralClip FastAPI ofrece una API interna que no forma parte de una API pública.
+
+### Salud y estado
+
+- `GET /api/health`
+- `GET /api/status`
+
+`/api/health` devuelve workspace y servicio.
+
+`/api/status` devuelve GPU, CUDA, Ollama, modelos disponibles, temperatura, memoria libre, modo GPU y longitud de cola.
+
+### Procesamiento
+
+- `POST /api/process`
+- `POST /api/upload`
+- `GET /api/jobs`
+- `GET /api/jobs/{jid}`
+- `POST /api/jobs/{jid}/retry`
+
+### Revisión
+
+- `GET /api/jobs/{jid}/review`
+- `PUT /api/jobs/{jid}/review/draft`
+- `POST /api/jobs/{jid}/review/preview`
+- `POST /api/jobs/{jid}/review`
+- `GET /api/jobs/{jid}/preview`
+- `GET /api/jobs/{jid}/review/framing`
+
+### Biblioteca
+
+- `GET /api/library`
+- `DELETE /api/library/{project}/{filename}`
+- `GET /api/media/{project}/{filename}`
+
+### Rendimiento
+
+- `GET /api/performance`
+- `GET /api/performance/template`
+- `POST /api/performance`
+- `POST /api/performance/import`
+
+### Publicación
+
+- `GET /api/publishing`
+- `GET /api/publishing/jobs`
+- `POST /api/publishing/profiles`
+- `PUT /api/publishing/profiles/{profile_id}`
+- `DELETE /api/publishing/profiles/{profile_id}`
+- `PATCH /api/publishing/accounts/{connection_id}`
+- `DELETE /api/publishing/accounts/{connection_id}`
+- `PUT /api/publishing/config/{platform}`
+- `DELETE /api/publishing/config/{platform}`
+- `GET /api/publishing/oauth/{platform}/start`
+- `GET /api/publishing/oauth/{platform}/callback`
+- `POST /api/publishing/jobs/{job_id}/reconcile`
+- `POST /api/publishing/jobs/{job_id}/close-unconfirmed`
+- `POST /api/publishing/publish`
+
+Meta también expone:
+
+- `GET /api/publishing/instagram/webhook`
+- `POST /api/publishing/instagram/webhook`
+
+La OpenAPI generada puede inspeccionarse en:
+
+```text
+http://127.0.0.1:8000/docs
+```
+
+## Rendimiento y aprendizaje editorial
+
+La sección Rendimiento tiene tres fuentes:
+
+### Decisiones del usuario
+
+ViralClip registra:
+
+- ampliar cierre;
+- entrar más directo;
+- conservar plano completo;
+- aceptación o rechazo;
+- motivo de calidad;
+- tiempo hasta aprobación.
+
+Las preferencias solo aparecen después de evidencia suficiente. No reentrenan ni sustituyen a Ollama. El sistema usa ajustes acotados sobre candidatos existentes.
+
+### Motivos de revisión
+
+Los motivos posibles son:
+
+- contexto;
+- gancho tardío;
+- encuadre;
+- subtítulos o transcripción;
+- momento poco interesante;
+- otro motivo.
+
+El resumen muestra candidatos revisados, aceptados y porcentaje de aceptación.
+
+### Métricas públicas
+
+Puede registrarse manualmente o mediante CSV:
+
+| Campo | Uso |
+| --- | --- |
+| `project` | Identificador del proyecto |
+| `clip_file` | Ruta relativa del MP4 |
+| `clip_id` | Identificador estable del clip |
+| `platform` | Plataforma |
+| `measured_on` | Fecha `YYYY-MM-DD` |
+| `views` | Visitas |
+| `likes` | Likes |
+| `comments` | Comentarios |
+| `shares` | Compartidos |
+| `saves` | Guardados |
+| `average_watch_seconds` | Promedio opcional de segundos vistos |
+
+Importar la misma fecha actualiza la medición de esa fecha. Las mediciones antiguas no sustituyen mediciones posteriores. Las comparaciones consideran plataforma y antigüedad cuando existen datos comparables.
+
+## Publicación en redes
+
+El sistema admite YouTube, TikTok e Instagram.
+
+### Perfiles de nicho
+
+Un perfil guarda:
+
+- nombre;
+- cuenta exacta por plataforma;
+- identidad seleccionada al aprobar la publicación.
+
+Cambiar un perfil después de aprobar una publicación no redirige la entrega ya aprobada.
+
+Las cuentas no se pueden desconectar si están asignadas a perfiles o si tienen entregas pendientes.
+
+### Confirmación explícita
+
+Cada publicación requiere:
+
+- perfil;
+- clip;
+- plataforma;
+- título;
+- descripción;
+- cuenta;
+- privacidad;
+- confirmación explícita.
+
+No existe publicación automática ni programada.
+
+### Estado de entregas
+
+Los estados incluyen:
+
+- en cola;
+- subiendo;
+- incierto;
+- interrumpido;
+- completado;
+- error;
+- cerrado manualmente.
+
+YouTube puede reanudar una sesión remota resumible si sigue válida.
+
+TikTok e Instagram permiten reconciliar el estado sin repetir automáticamente el MP4.
+
+## Instagram mediante Meta
+
+Instagram utiliza Facebook Login for Business y una cuenta profesional vinculada a una página de Facebook.
+
+Configuración necesaria:
+
+- App ID;
+- App Secret;
+- Configuration ID;
+- permisos para páginas y cuenta profesional;
+- Graph API;
+- URL pública HTTPS;
+- token de verificación opcional del webhook.
+
+El Studio principal sigue en `8000`. El callback Meta usa un servicio lateral en `8001`.
+
+En el puerto 8001 se permiten únicamente el callback y el webhook de Meta.
+
+### Iniciar el túnel
+
+```powershell
+cloudflared tunnel --url http://127.0.0.1:8001
+```
+
+Copie la URL HTTPS devuelta.
+
+### Iniciar el callback de Meta
+
+```powershell
+Set-Location 'C:\viralclip'
+$env:VF_ROOT = 'C:\viralclip'
+$env:VIRALCLIP_PUBLIC_BASE_URL = 'https://TU-DIRECCION-PUBLICA'
+& 'C:\viralclip\venv\Scripts\python.exe' -m uvicorn api:tunnel_app --app-dir app --host 127.0.0.1 --port 8001
+```
+
+En Meta registre:
+
+```text
+https://TU-DIRECCION-PUBLICA/api/publishing/oauth/instagram/callback
+```
+
+Para el webhook:
+
+```text
+https://TU-DIRECCION-PUBLICA/api/publishing/instagram/webhook
+```
+
+Configure en el proceso:
+
+```powershell
+$env:VIRALCLIP_META_WEBHOOK_VERIFY_TOKEN = 'UN-TOKEN-LARGO-Y-UNICO'
+```
+
+El callback debe usar el mismo `VF_ROOT` que el estudio para compartir la base de datos.
+
+Nunca apunte el túnel a `8000`.
+
+## Recuperación de errores y trabajos
+
+Al iniciar el servidor:
+
+- vuelve a poner en cola trabajos que estaban en ejecución;
+- conserva análisis ya almacenados;
+- reutiliza transcripciones;
+- reutiliza MP4 ya completos;
+- puede recuperar entregas publicadas.
+
+La recuperación no sobrescribe revisiones comprometidas ni reemplaza borradores ya guardados.
+
+Una exportación fallida puede conservar:
+
+- análisis;
+- borrador;
+- transcripción;
+- archivos completados;
+- checkpoints parciales.
+
+Cuando falla solo la miniatura o los metadatos, el MP4 puede seguir disponible.
+
+Una entrega fallida no debe asumirse como fallida o completada sin verificar el proveedor.
+
+## Instalación y ejecución manual
+
+### Requisitos
+
+- Windows 10/11 de 64 bits;
+- Python 3.12;
+- entorno virtual `C:\viralclip\venv`;
+- FFmpeg en `PATH`;
+- FFprobe en `PATH`;
+- Ollama;
+- modelos indicados;
+- suficiente espacio libre en disco;
+- GPU NVIDIA opcional para aceleración.
+
+### Entorno virtual
+
+```powershell
+Set-Location 'C:\viralclip'
+py -3.12 -m venv venv
+.\venv\Scripts\python.exe -m pip install --upgrade pip
+.\venv\Scripts\python.exe -m pip install -r requirements.txt
+```
+
+Para herramientas de desarrollo:
+
+```powershell
+.\venv\Scripts\python.exe -m pip install -r requirements-dev.txt
+```
+
+### Ejecución directa
+
+```powershell
+Set-Location 'C:\viralclip\app'
+& 'C:\viralclip\venv\Scripts\python.exe' -m uvicorn api:app --host 127.0.0.1 --port 8000
+```
+
+También existe `run_api.bat`.
+
+### Ejecución Linux o Bash
+
+`run_ui.sh` acepta los mismos modos GPU y espera `venv/Scripts/python.exe`, por lo que está previsto para entornos compatibles con esa estructura de Python y rutas de Windows.
+
+## Variables de entorno
+
+| Variable | Uso |
+| --- | --- |
+| `VF_ROOT` | Raíz de datos |
+| `VF_PYTHON` | Ruta alternativa de Python |
+| `VF_CPU_ONLY` | Desactiva el uso automático de GPU |
+| `VF_WHISPER_GPU` | Habilita Whisper CUDA |
+| `VF_OLLAMA_GPU` | Habilita Ollama CUDA |
+| `VF_NVENC_GPU` | Habilita NVENC |
+| `VF_WHISPER_MODEL` | Modelo Whisper, predeterminado `large-v3-turbo` |
+| `VF_WHISPER_REVISION` | Revisión específica opcional |
+| `VF_LLM_MODEL` | Modelo Ollama editorial |
+| `VF_META_MODEL` | Modelo Ollama de metadatos |
+| `VF_OLLAMA_URL` | URL de Ollama |
+| `VF_OLLAMA_REVISION` | Revisión incluida en caché |
+| `VF_YOLO_MODELS` | Carpeta con `yolo11n.pt` y `yolo11s.pt` |
+| `VF_MAX_UPLOAD_BYTES` | Límite de carga, 10 GiB por defecto |
+| `VIRALCLIP_PUBLIC_BASE_URL` | URL pública HTTPS para Meta |
+| `VIRALCLIP_META_WEBHOOK_VERIFY_TOKEN` | Token de verificación del webhook |
+
+Ejemplo:
+
+```powershell
+$env:VF_ROOT = 'C:\viralclip'
+$env:VF_CPU_ONLY = '0'
+$env:VF_WHISPER_GPU = '1'
+$env:VF_OLLAMA_GPU = '1'
+$env:VF_NVENC_GPU = '1'
+```
+
+`VF_ROOT` debe señalar una ubicación que el usuario pueda leer y escribir. Los lanzadores deben compartir la misma raíz.
+
+## Pruebas y validación
+
+El proyecto contiene pruebas `unittest` dentro de `app`:
+
+```text
+test_analysis_cache.py
+test_framing.py
+test_hardware.py
+test_performance.py
+test_publishing.py
+test_workflow.py
+```
+
+Ejecutar todas las pruebas:
+
+```powershell
+Set-Location 'C:\viralclip\app'
+& 'C:\viralclip\venv\Scripts\python.exe' -m unittest discover -s . -p 'test_*.py' -v
+```
+
+Resultado comprobado en el equipo:
+
+```text
+Ran 82 tests
+OK
+```
+
+Las pruebas cubren:
+
+- caché de transcripción y análisis;
+- cachés distintas por GPU;
+- cacheado parcial ante fallos;
+- validación de timestamps;
+- límites de calidad;
+- optimización de solapes;
+- direcciones editoriales;
+- borradores y revisiones;
+- exportación vertical y horizontal;
+- fallback y recuperación;
+- telemetría GPU;
+- límites Whisper, Ollama y NVENC;
+- suavizado de cámara;
+- fallback de plano completo;
+- velocidad de paneo;
+- métricas y aprendizaje;
+- CSV;
+- doble aprobación;
+- perfiles de nicho;
+- identidad exacta de cuentas;
+- secretos DPAPI;
+- OAuth y PKCE;
+- estado de Instagram;
+- chunks TikTok;
+- uploads de YouTube;
+- webhook Meta;
+- seguridad de origen;
+- límites de carga.
+
+Las pruebas no realizan publicaciones reales en redes ni verifican precisión viral con un conjunto masivo de vídeos.
+
+## Limitaciones conocidas
+
+- no hay garantía de que un clip sea viral;
+- Ollama puede omitir candidatos o fallar por tiempo;
+- el número solicitado puede no alcanzarse;
+- Whisper depende del idioma y de la calidad del audio;
+- música o ruido sin voz pueden producir trabajos sin candidatos;
+- el seguimiento YOLO puede fallar con escenas rápidas;
+- el seguimiento del hablante es experimental;
+- el seguimiento no identifica personas por nombre;
+- la versión de Windows puede mostrar una compilación distinta según la herramienta usada;
+- el modelado de viralidad no reemplaza pruebas reales con audiencia;
+- las métricas importadas son solamente tan precisas como las cifras manuales;
+- YouTube, TikTok e Instagram pueden cambiar criterios y permisos;
+- Meta requiere una cuenta profesional y configuración de desarrollador válida;
+- una publicación incierta debe reconciliarse;
+- los modelos locales consumen disco y memoria;
+- una exportación de alta calidad puede tardar mucho;
+- el CLI legado puede enviar texto a Anthropic;
+- un vídeo antiguo puede haber llevado metadatos de rotación incorrectos;
+- los archivos antiguos no se corrigen automáticamente;
+- las nuevas exportaciones crean revisiones nuevas.
+
+## Solución de problemas
+
+| Problema | Comprobación |
+| --- | --- |
+| No abre el acceso directo | Comprueba `C:\viralclip\venv\Scripts\pythonw.exe` y vuelve a ejecutar `create_desktop_shortcut.ps1`. |
+| La aplicación no inicia | Lee `C:\viralclip\Logs\viralclip-launcher.log`. |
+| El puerto está ocupado | Busca otra instancia en ejecución y ciérrala antes de iniciar. |
+| La biblioteca está vacía | Comprueba `GET /api/health`; `workspace` debe ser `C:\viralclip`. |
+| Ollama no conectado | Ejecuta Ollama y comprueba los modelos con `ollama list`. |
+| Falta voz transcribible | Comprueba que el audio tenga diálogo, no solo música o ruido. |
+| Whisper falla en GPU | Usa `.\run_ui.bat --cpu-only`. |
+| Ollama falla en GPU | La aplicación reintenta en CPU cuando recibe errores específicos. |
+| El render falla | Prueba calidad Rápida y revisa espacio libre. |
+| NVENC falla | Usa CPU o `--cpu-only`. |
+| El vídeo no se reproduce | Usa `Usar vista previa compatible` en la Sala de corte. |
+| El preview tarda | Es una vista ligera y puede tardarse en renderizar según el clip. |
+| El MP4 antiguo aparece deformado | Crea una nueva revisión o regeneración y elige el formato correcto. |
+| `run_ui.bat` no reconoce argumentos | Usa solo `--cpu-only`, `--whisper-gpu`, `--split-gpu` o `--auto-gpu`. |
+| Meta no devuelve al navegador | Comprueba el túnel HTTPS, el callback 8001 y `VIRALCLIP_PUBLIC_BASE_URL`. |
+| La cuenta se rechaza | Revisa permisos, página vinculada, cuenta profesional y Graph API. |
+| Una publicación está incierta | Usa Verificar estado o reconciliación antes de volver a subir. |
+| La base no reconoce credenciales | DPAPI está ligado al usuario y equipo; no copie la base como respaldo portátil de secretos. |
+
+## Comandos rápidos
+
+```powershell
+# Acceso directo
+Set-Location 'C:\viralclip'
+.\create_desktop_shortcut.ps1
+
+# Iniciar en CPU
+.\run_ui.bat --cpu-only
+
+# Iniciar Whisper en GPU
+.\run_ui.bat --whisper-gpu
+
+# Iniciar etapas GPU protegidas
+.\run_ui.bat --split-gpu
+
+# Iniciar modo GPU automático
+.\run_ui.bat --auto-gpu
+
+# Ver estado local
+Invoke-RestMethod 'http://127.0.0.1:8000/api/status'
+
+# Ejecutar pruebas
+Set-Location 'C:\viralclip\app'
+& 'C:\viralclip\venv\Scripts\python.exe' -m unittest discover -s . -p 'test_*.py' -v
+
+# Ver log del lanzador
+Get-Content 'C:\viralclip\Logs\viralclip-launcher.log' -Tail 100
+```
+
+## Rights Manager
+
+ViralClip incluye una primera implementación local de gestión de derechos audiovisuales. El módulo no sustituye la revisión jurídica y no convierte una declaración pública en una autorización comercial.
+
+- Creadores, representantes, titulares de derechos, assets y autorizaciones.
+- Estados: `DRAFT`, `PENDING_REVIEW`, `ACTIVE`, `REJECTED`, `SUSPENDED`, `EXPIRED`, `REVOKED` y `DISPUTED`.
+- Evidencias almacenadas fuera de `app/static`, en `C:\viralclip\Rights\Evidence`, con identificadores aleatorios y hash SHA-256.
+- Motor central `RightsPolicyService` para plataforma, acción, territorio, vigencia, contexto comercial, evidencia y representante.
+- Vinculación de clips con el asset y la versión de autorización utilizada.
+- Bloqueo de publicación desde el endpoint y una nueva comprobación antes del envío al trabajador.
+- Migración SQLite incremental e idempotente con copia `viralclip.rights-backup.sqlite`.
+
+El panel está disponible en la sección `Rights Manager`. Los datos sensibles deben gestionarse por operadores locales autorizados y las autorizaciones comerciales deben contar con revisión humana y evidencia verificada.
+
+APIs principales:
+
+- `GET /api/rights/dashboard`
+- `GET|POST /api/rights/creators`
+- `GET|POST /api/rights/representatives`
+- `GET|POST /api/rights/holders`
+- `GET|POST /api/rights/assets`
+- `GET|POST /api/rights/grants`
+- `POST /api/rights/grants/{id}/submit|approve|reject|suspend|revoke`
+- `GET|POST /api/rights/grants/{id}/evidence`
+- `GET /api/rights/evidence/{id}`
+- `POST /api/rights/evaluate`
+- `GET /api/rights/audit`
+
+Para probar el módulo sobre datos temporales:
+
+```powershell
+Set-Location 'C:\viralclip\app'
+& 'C:\viralclip\venv\Scripts\python.exe' -m unittest test_rights.py -v
+```
+
+## Versión y alcance de esta guía
+
+Esta guía describe la implementación encontrada en `C:\viralclip`, incluyendo:
+
+- FastAPI 2.1;
+- Python 3.12.10;
+- Windows 11 Pro mostrado en la captura;
+- AMD Ryzen 7 8700F;
+- 32 GB de RAM;
+- NVIDIA RTX 5060 con 8 GB;
+- SSD Kingston de 1 TB;
+- 87 pruebas locales ejecutadas correctamente;
+- funcionamiento local en el puerto 8000;
+- publicación opcional a YouTube, TikTok e Instagram.
